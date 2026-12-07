@@ -1,7 +1,13 @@
 import crypto from 'crypto';
-import { isSafeHttpUrl } from './format';
 
-const HOST_HEADER_PATTERN = /^[a-z0-9.-]+(:\d{1,5})?$/i;
+const HOST_HEADER_PATTERN = /^(\[[0-9a-f:]+\]|[a-z0-9.-]+)(:\d{1,5})?$/i;
+
+function extractSafeHost(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const first = raw.split(',')[0]?.trim().toLowerCase();
+  if (!first || !HOST_HEADER_PATTERN.test(first)) return null;
+  return first;
+}
 
 export function hashPin(pin: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -48,18 +54,12 @@ export function verifySameOrigin(request: Request): string | null {
   try {
     const sourceHost = new URL(sourceHeader).host.toLowerCase();
     const requestUrlHost = new URL(request.url).host.toLowerCase();
-    const forwardedHost =
-      process.env.VERCEL === '1'
-        ? request.headers.get('x-forwarded-host')?.split(',')[0]?.trim().toLowerCase()
-        : undefined;
-    const directHost = request.headers.get('host')?.split(',')[0]?.trim().toLowerCase();
+    const forwardedHost = extractSafeHost(request.headers.get('x-forwarded-host'));
+    const directHost = extractSafeHost(request.headers.get('host'));
 
     const allowedHosts = new Set(
       [requestUrlHost, directHost, forwardedHost].filter(Boolean) as string[]
     );
-    if (process.env.NEXT_PUBLIC_APP_URL && isSafeHttpUrl(process.env.NEXT_PUBLIC_APP_URL)) {
-      allowedHosts.add(new URL(process.env.NEXT_PUBLIC_APP_URL).host.toLowerCase());
-    }
 
     if (!allowedHosts.has(sourceHost)) {
       return 'Cross-origin request blocked.';
@@ -71,11 +71,6 @@ export function verifySameOrigin(request: Request): string | null {
 }
 
 export function resolveSafeOrigin(request: Request): string {
-  const configured = (process.env.NEXT_PUBLIC_APP_URL || process.env.APP_URL || '').trim();
-  if (configured && isSafeHttpUrl(configured)) {
-    return new URL(configured).origin;
-  }
-
   const url = new URL(request.url);
   const protoHeader = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
   const proto =
@@ -83,15 +78,16 @@ export function resolveSafeOrigin(request: Request): string {
       ? protoHeader
       : url.protocol.replace(':', '');
 
-  const rawHost =
-    (process.env.VERCEL === '1'
-      ? request.headers.get('x-forwarded-host')?.split(',')[0]?.trim()
-      : undefined) ||
-    request.headers.get('host')?.split(',')[0]?.trim() ||
+  const safeHost =
+    extractSafeHost(request.headers.get('x-forwarded-host')) ||
+    extractSafeHost(request.headers.get('host')) ||
     url.host;
 
-  const safeHost = HOST_HEADER_PATTERN.test(rawHost) ? rawHost : url.host;
   return `${proto}://${safeHost}`;
+}
+
+export function isSecureRequest(request: Request): boolean {
+  return resolveSafeOrigin(request).startsWith('https://');
 }
 
 function signChatPayload(chatId: string, secret: string): string {

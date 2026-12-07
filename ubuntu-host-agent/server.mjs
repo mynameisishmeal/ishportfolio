@@ -1,0 +1,2917 @@
+#!/usr/bin/env node
+/**
+ * Ubuntu Host Management Agent (Zero-dependency, Loopback-only, Typed Allowlist API)
+ *
+ * Security invariants (from ubuntu-hosting-platform-ai-handover.md):
+ * - Binds strictly to 127.0.0.1 (exposed only via Cloudflare Tunnel HTTPS).
+ * - Requires Bearer token + HMAC-SHA256 request signature + 60s replay window.
+ * - Uses execFile / spawn with shell:false exclusively (ZERO arbitrary shell endpoints).
+ * - Hard-protects existing workloads (kopi, nginx, ssh, cloudflared, mailbox-scanner, expressvpn-italy).
+ * - Enforces fail-closed VPN readiness before starting VPN-dependent Docker containers.
+ * - Refuses VPN profile deletion while any container shares its network namespace.
+ * - Pipes ExpressVPN activation codes via stdin only (never argv, never logged).
+ */
+
+import http from 'node:http';
+import crypto from 'node:crypto';
+import os from 'node:os';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+const BIND_HOST = '127.0.0.1';
+const PORT = Number(process.env.HOST_AGENT_PORT || 4190);
+const ROUTER_PORT = Number(process.env.HOST_ROUTER_PORT || 4191);
+const AUTH_TOKEN = (process.env.HOST_AGENT_TOKEN || '').trim();
+const SIGNING_SECRET = (process.env.HOST_AGENT_SECRET || '').trim();
+const MAX_BODY_BYTES = 64 * 1024;
+const MAX_DEPLOY_BODY_BYTES = 72 * 1024 * 1024; // 72 MB for up to 50 MB base64 ZIP
+const MAX_CLOCK_SKEW_SECONDS = 60;
+const HOSTNAME_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+const SLUG_RE = /^[a-z0-9][a-z0-9-]{2,48}$/;
+const RESERVED_PORTS = new Set([
+  22, 80, 443, 3000, 4190, 4191, 5000, 5001,
+  8080, 8081, 8082, 8083, 8084, 8085,
+  9081, 9082, 9083, 9084, 9085, 20241,
+]);
+const TENANT_BASE_DIR = '/home/ab/hosted-tenants';
+const ROUTES_FILE = path.join(TENANT_BASE_DIR, 'routes.json');
+
+if (AUTH_TOKEN.length < 24 || SIGNING_SECRET.length < 24) {
+  console.error(
+    '[host-agent] Refusing to start: HOST_AGENT_TOKEN and HOST_AGENT_SECRET must each be >= 24 characters.'
+  );
+  process.exit(1);
+}
+
+const PROFILE_RE = /^[a-z][a-z0-9-]{1,24}$/;
+const REGION_RE = /^[a-z0-9][a-z0-9()-]{1,64}$/;
+const TARGET_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}$/;
+const IP_OUTPUT_RE = /^(?:\d{1,3}\.){3}\d{1,3}$|^[0-9a-f:]{3,45}$/i;
+
+let cachedVpnRegions = { items: [], fetchedAt: 0, sourceContainer: '' };
+const VPN_REGIONS_TTL_MS = 10 * 60 * 1000;
+
+function formatVpnRegion(rawId) {
+  const id = String(rawId || '').trim().toLowerCase();
+  if (id === 'smart') {
+    return { id: 'smart', country: 'Recommended', label: 'Smart Location (Auto)' };
+  }
+  const cleanWords = str =>
+    str
+      .split('-')
+      .filter(Boolean)
+      .map(w => {
+        if (w === 'uk' || w === 'usa' || w === 'us' || w === 'uae' || w === 'dc' || w === 'nj' || w === 'ny' || w === 'la') {
+          return w.toUpperCase();
+        }
+        return w.charAt(0).toUpperCase() + w.slice(1);
+      })
+      .join(' ');
+
+  const multiWordCountries = [
+    'united-states',
+    'united-kingdom',
+    'south-africa',
+    'south-korea',
+    'new-zealand',
+    'hong-kong',
+    'costa-rica',
+    'czech-republic',
+    'bosnia-and-herzegovina',
+    'isle-of-man',
+    'sri-lanka',
+    'north-macedonia',
+    'trinidad-and-tobago',
+    'dominican-republic',
+    'puerto-rico',
+  ];
+
+  let countrySlug = id.split('-')[0] || id;
+  let citySlug = id.includes('-') ? id.slice(countrySlug.length + 1) : '';
+
+  for (const mc of multiWordCountries) {
+    if (id === mc) {
+      countrySlug = mc;
+      citySlug = '';
+      break;
+    }
+    if (id.startsWith(`${mc}-`)) {
+      countrySlug = mc;
+      citySlug = id.slice(mc.length + 1);
+      break;
+    }
+  }
+
+  const country = cleanWords(countrySlug);
+  const label = citySlug ? `${country} — ${cleanWords(citySlug)}` : country;
+  return { id, country, label };
+}
+
+async function getLiveVpnRegions(forceRefresh = false) {
+  if (
+    !forceRefresh &&
+    cachedVpnRegions.items.length > 0 &&
+    Date.now() - cachedVpnRegions.fetchedAt < VPN_REGIONS_TTL_MS
+  ) {
+    return cachedVpnRegions;
+  }
+
+  const dockerState = await listDockerContainers();
+  const runningVpn = (dockerState.containers || []).filter(
+    c =>
+      c.state === 'running' &&
+      c.name.startsWith('expressvpn-') &&
+      c.name !== 'expressvpn-diagnostic' &&
+      c.name !== 'expressvpn-debug'
+  );
+  // Prefer expressvpn-italy first since it is always running
+  runningVpn.sort((a, b) => (a.name === 'expressvpn-italy' ? -1 : b.name === 'expressvpn-italy' ? 1 : 0));
+
+  for (const c of runningVpn) {
+    const res = await runCmd(
+      'docker',
+      ['exec', c.name, '/opt/expressvpn/bin/expressvpnctl', 'get', 'regions'],
+      10000
+    );
+    if (!res.ok || !res.stdout.trim()) continue;
+    const seen = new Set();
+    const items = [];
+    for (const rawLine of res.stdout.split(/\r?\n/)) {
+      const id = rawLine.trim().toLowerCase();
+      if (!id || seen.has(id) || !REGION_RE.test(id)) continue;
+      seen.add(id);
+      items.push(formatVpnRegion(id));
+    }
+    if (items.length > 0) {
+      items.sort((a, b) => {
+        if (a.id === 'smart') return -1;
+        if (b.id === 'smart') return 1;
+        return a.label.localeCompare(b.label);
+      });
+      cachedVpnRegions = { items, fetchedAt: Date.now(), sourceContainer: c.name };
+      return cachedVpnRegions;
+    }
+  }
+
+  return cachedVpnRegions;
+}
+
+async function validateLiveVpnRegion(region) {
+  const clean = String(region || '').trim().toLowerCase();
+  if (!REGION_RE.test(clean)) {
+    return { ok: false, error: `Invalid region format "${region}".` };
+  }
+  const live = await getLiveVpnRegions(false);
+  if (live.items.length > 0) {
+    const exact = live.items.find(r => r.id === clean);
+    if (exact) return { ok: true, region: exact.id };
+    // Allow country prefix convenience (e.g. "italy" -> "italy-naples") if unambiguous or first match?
+    // Better: resolve exact country prefix only if user chose country shorthand, otherwise reject invalid region clearly!
+    const prefixMatch = live.items.find(r => r.id.startsWith(`${clean}-`));
+    if (prefixMatch) return { ok: true, region: prefixMatch.id };
+    return {
+      ok: false,
+      error: `Region "${clean}" does not exist in ExpressVPN (${live.items.length} live regions available). Pick a valid region from the list.`,
+    };
+  }
+  return { ok: true, region: clean };
+}
+
+async function handleVpnRegions(res, forceRefresh = false) {
+  const live = await getLiveVpnRegions(forceRefresh);
+  return sendJson(res, 200, {
+    success: true,
+    regions: live.items,
+    count: live.items.length,
+    sourceContainer: live.sourceContainer || null,
+    checkedAt: new Date(live.fetchedAt || Date.now()).toISOString(),
+  });
+}
+
+const PROTECTED_WORKLOADS = new Set([
+  'kopi',
+  'kopi.service',
+  'nginx',
+  'nginx.service',
+  'ssh',
+  'sshd',
+  'cloudflared',
+  'cloudflared.service',
+  'mailbox-scanner',
+  'mailbox-scanner.service',
+  'expressvpn-italy',
+  'expressvpn-diagnostic',
+  'italy',
+]);
+
+function isProtectedWorkload(name) {
+  const clean = String(name || '').trim().toLowerCase();
+  return PROTECTED_WORKLOADS.has(clean) || clean.startsWith('kopi_broker_');
+}
+
+const CORE_SYSTEMD_SERVICES = ['kopi', 'cloudflared', 'mailbox-scanner', 'nginx', 'ssh'];
+
+function timingSafeEqualStr(a, b) {
+  const bufA = Buffer.from(String(a), 'utf8');
+  const bufB = Buffer.from(String(b), 'utf8');
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+function verifyRequestAuth(req, pathWithQuery, rawBody) {
+  const authHeader = String(req.headers['authorization'] || '');
+  if (!authHeader.startsWith('Bearer ')) {
+    return 'Missing Bearer authorization header.';
+  }
+  const providedToken = authHeader.slice(7).trim();
+  if (!timingSafeEqualStr(providedToken, AUTH_TOKEN)) {
+    return 'Invalid authorization token.';
+  }
+
+  const tsHeader = String(req.headers['x-agent-timestamp'] || '').trim();
+  const sigHeader = String(req.headers['x-agent-signature'] || '').trim().toLowerCase();
+  const tsNum = Number(tsHeader);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(tsNum) || Math.abs(nowSec - tsNum) > MAX_CLOCK_SKEW_SECONDS) {
+    return 'Request timestamp expired or invalid.';
+  }
+
+  const bodyHash = crypto.createHash('sha256').update(rawBody, 'utf8').digest('hex');
+  const canonical = `${tsHeader}.${(req.method || 'GET').toUpperCase()}.${pathWithQuery}.${bodyHash}`;
+  const expectedSig = crypto
+    .createHmac('sha256', SIGNING_SECRET)
+    .update(canonical, 'utf8')
+    .digest('hex');
+
+  if (!timingSafeEqualStr(sigHeader, expectedSig)) {
+    return 'Invalid request signature.';
+  }
+  return null;
+}
+
+async function runCmd(bin, args, timeoutOrOpts = 15000) {
+  const opts =
+    typeof timeoutOrOpts === 'number'
+      ? { timeoutMs: timeoutOrOpts }
+      : timeoutOrOpts && typeof timeoutOrOpts === 'object'
+        ? timeoutOrOpts
+        : {};
+  const timeout = Number(opts.timeoutMs) || 15000;
+  try {
+    const { stdout, stderr } = await execFileAsync(bin, args, {
+      timeout,
+      maxBuffer: 4 * 1024 * 1024,
+      shell: false,
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      env: {
+        ...process.env,
+        PATH: `${process.env.HOME || '/home/ab'}/.wasmer/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+        ...(opts.env || {}),
+      },
+    });
+    return { ok: true, stdout: stdout || '', stderr: stderr || '' };
+  } catch (err) {
+    return {
+      ok: false,
+      stdout: err?.stdout || '',
+      stderr: err?.stderr || err?.message || 'Command failed',
+      code: err?.code,
+    };
+  }
+}
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(body);
+}
+
+function readRequestBody(req, maxBytes = MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    let total = 0;
+    const chunks = [];
+    req.on('data', chunk => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error('Request body too large.'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+async function getSystemdStatus(unitName) {
+  const cleanUnit = unitName.endsWith('.service') ? unitName : `${unitName}.service`;
+  const res = await runCmd('systemctl', [
+    'show',
+    cleanUnit,
+    '--property=ActiveState,SubState',
+    '--no-pager',
+  ]);
+  const map = {};
+  for (const line of res.stdout.split('\n')) {
+    const [k, v] = line.split('=');
+    if (k && v !== undefined) map[k.trim()] = v.trim();
+  }
+  return {
+    name: unitName.replace(/\.service$/, ''),
+    active: map.ActiveState || 'unknown',
+    subState: map.SubState || 'unknown',
+  };
+}
+
+async function listDockerContainers() {
+  const res = await runCmd('docker', [
+    'ps',
+    '-a',
+    '--format',
+    '{{.Names}}\t{{.Status}}\t{{.State}}\t{{.Image}}\t{{.Ports}}',
+  ]);
+  if (!res.ok) return { available: false, containers: [] };
+  const containers = res.stdout
+    .split('\n')
+    .map(l => l.trim())
+    .filter(Boolean)
+    .map(line => {
+      const [name = '', status = '', state = '', image = '', ports = ''] = line.split('\t');
+      return { name, status, state, image, ports };
+    });
+  return { available: true, containers };
+}
+
+async function findDependentContainersForVpn(vpnContainerName) {
+  const inspectVpn = await runCmd('docker', ['inspect', '--format', '{{.Id}}', vpnContainerName]);
+  const vpnId = inspectVpn.ok ? inspectVpn.stdout.trim() : '';
+
+  const allRes = await runCmd('docker', [
+    'ps',
+    '-a',
+    '--format',
+    '{{.Names}}',
+  ]);
+  if (!allRes.ok) return [];
+  const names = allRes.stdout
+    .split('\n')
+    .map(s => s.trim())
+    .filter(s => s && s !== vpnContainerName);
+
+  const dependents = [];
+  for (const name of names) {
+    const netRes = await runCmd('docker', [
+      'inspect',
+      '--format',
+      '{{.HostConfig.NetworkMode}}',
+      name,
+    ]);
+    if (!netRes.ok) continue;
+    const mode = netRes.stdout.trim();
+    if (
+      mode === `container:${vpnContainerName}` ||
+      (vpnId && (mode === `container:${vpnId}` || mode === `container:${vpnId.slice(0, 12)}`))
+    ) {
+      dependents.push(name);
+    }
+  }
+  return dependents;
+}
+
+async function inspectVpnContainer(containerName, containerState) {
+  const profileName = containerName.replace(/^expressvpn-/, '');
+  const dependentContainers = await findDependentContainersForVpn(containerName);
+  const protectedProfile = profileName === 'italy';
+
+  if (containerState !== 'running') {
+    return {
+      name: profileName,
+      containerName,
+      containerState,
+      status: 'stopped',
+      region: '',
+      exitIp: '',
+      networkLock: 'unknown',
+      dependentContainers,
+      protectedProfile,
+    };
+  }
+
+  const statusRes = await runCmd(
+    'docker',
+    ['exec', containerName, '/opt/expressvpn/bin/expressvpnctl', 'status'],
+    10000
+  );
+  const raw = `${statusRes.stdout}\n${statusRes.stderr}`;
+
+  let status = 'unknown';
+  let region = '';
+  let networkLock = 'unknown';
+
+  if (/Not logged in/i.test(raw)) {
+    status = 'not_logged_in';
+  } else if (/Connected to\s+(.+)/i.test(raw)) {
+    status = 'connected';
+    const m = raw.match(/Connected to\s+([^\r\n]+)/i);
+    if (m) region = m[1].trim();
+  } else if (/Not connected|Disconnected/i.test(raw)) {
+    status = 'disconnected';
+  }
+
+  const lockMatch = raw.match(/Network Lock:\s*([^\r\n]+)/i);
+  if (lockMatch) networkLock = lockMatch[1].trim();
+
+  let exitIp = '';
+  if (status === 'connected') {
+    const ipRes = await runCmd(
+      'docker',
+      ['exec', containerName, 'curl', '-fsS', '--max-time', '5', 'https://api.ipify.org'],
+      8000
+    );
+    if (ipRes.ok) {
+      exitIp = ipRes.stdout.trim();
+    }
+  }
+
+  return {
+    name: profileName,
+    containerName,
+    containerState,
+    status,
+    region,
+    exitIp,
+    networkLock,
+    dependentContainers,
+    protectedProfile,
+  };
+}
+
+async function getDiskInfo() {
+  const res = await runCmd('df', ['-BG', '--output=size,used,avail,pcent', '/']);
+  if (!res.ok) return { totalGb: 'n/a', usedGb: 'n/a', availGb: 'n/a', percent: 'n/a' };
+  const lines = res.stdout.trim().split('\n');
+  const parts = (lines[lines.length - 1] || '').trim().split(/\s+/);
+  return {
+    totalGb: parts[0] || 'n/a',
+    usedGb: parts[1] || 'n/a',
+    availGb: parts[2] || 'n/a',
+    percent: parts[3] || 'n/a',
+  };
+}
+
+function readBatteryInfo() {
+  const base = '/sys/class/power_supply';
+  try {
+    if (!fs.existsSync(base)) {
+      return { present: false, percent: null, status: 'AC Power', acOnline: true };
+    }
+    const entries = fs.readdirSync(base);
+    let acOnline = null;
+    for (const name of entries) {
+      if (/^(AC|ADP|ACAD|Mains)/i.test(name)) {
+        const onlinePath = path.join(base, name, 'online');
+        if (fs.existsSync(onlinePath)) {
+          acOnline = fs.readFileSync(onlinePath, 'utf8').trim() === '1';
+          break;
+        }
+      }
+    }
+    const batName = entries.find(n => /^BAT/i.test(n));
+    if (!batName) {
+      return { present: false, percent: null, status: 'AC Power', acOnline };
+    }
+    const batDir = path.join(base, batName);
+    const capPath = path.join(batDir, 'capacity');
+    const statusPath = path.join(batDir, 'status');
+    const rawCap = fs.existsSync(capPath) ? Number(fs.readFileSync(capPath, 'utf8').trim()) : NaN;
+    const status = fs.existsSync(statusPath) ? fs.readFileSync(statusPath, 'utf8').trim() : 'Unknown';
+    return {
+      present: true,
+      name: batName,
+      percent: Number.isFinite(rawCap) ? Math.max(0, Math.min(100, Math.round(rawCap))) : null,
+      status,
+      acOnline,
+    };
+  } catch {
+    return { present: false, percent: null, status: 'Unknown', acOnline: null };
+  }
+}
+
+async function handleHealth(res) {
+  const totalMb = Math.round(os.totalmem() / (1024 * 1024));
+  const freeMb = Math.round(os.freemem() / (1024 * 1024));
+  const usedMb = Math.max(0, totalMb - freeMb);
+  const percent = totalMb > 0 ? Math.round((usedMb / totalMb) * 100) : 0;
+
+  const [disk, dockerState, coreServices] = await Promise.all([
+    getDiskInfo(),
+    listDockerContainers(),
+    Promise.all(CORE_SYSTEMD_SERVICES.map(svc => getSystemdStatus(svc))),
+  ]);
+
+  const runningContainers = dockerState.containers.filter(c => c.state === 'running').length;
+  const battery = readBatteryInfo();
+
+  return sendJson(res, 200, {
+    success: true,
+    hostname: os.hostname(),
+    os: `${os.type()} ${os.release()}`,
+    kernel: os.release(),
+    arch: os.arch(),
+    uptimeSeconds: Math.floor(os.uptime()),
+    loadAvg: os.loadavg().map(n => Number(n.toFixed(2))),
+    memory: { totalMb, usedMb, freeMb, percent },
+    disk,
+    battery,
+    docker: {
+      available: dockerState.available,
+      runningContainers,
+      totalContainers: dockerState.containers.length,
+    },
+    coreServices,
+    checkedAt: new Date().toISOString(),
+  });
+}
+
+async function handleInventory(res) {
+  const [dockerState, volRes, services] = await Promise.all([
+    listDockerContainers(),
+    runCmd('docker', ['volume', 'ls', '--format', '{{.Name}}']),
+    Promise.all(CORE_SYSTEMD_SERVICES.map(svc => getSystemdStatus(svc))),
+  ]);
+
+  const volumes = volRes.ok
+    ? volRes.stdout
+        .split('\n')
+        .map(s => s.trim())
+        .filter(Boolean)
+    : [];
+
+  const vpnCliAvailable = fs.existsSync('/usr/local/bin/vpn');
+
+  return sendJson(res, 200, {
+    success: true,
+    containers: dockerState.containers,
+    volumes,
+    services,
+    vpnCliAvailable,
+    checkedAt: new Date().toISOString(),
+  });
+}
+
+async function handleListVpnProfiles(res) {
+  const dockerState = await listDockerContainers();
+  if (!dockerState.available) {
+    return sendJson(res, 503, { success: false, error: 'Docker daemon is unavailable.' });
+  }
+  const vpnContainers = dockerState.containers.filter(c => c.name.startsWith('expressvpn-'));
+  const profiles = await Promise.all(
+    vpnContainers.map(c => inspectVpnContainer(c.name, c.state))
+  );
+  return sendJson(res, 200, {
+    success: true,
+    profiles,
+    checkedAt: new Date().toISOString(),
+  });
+}
+
+async function handleVpnCreate(res, body) {
+  const profile = String(body?.profile || '').trim().toLowerCase();
+  const region = String(body?.region || '').trim().toLowerCase();
+  if (!PROFILE_RE.test(profile) || !REGION_RE.test(region)) {
+    return sendJson(res, 400, { success: false, error: 'Invalid VPN profile name or region.' });
+  }
+  const run = await runCmd('/usr/local/bin/vpn', ['create', profile, region], 30000);
+  if (!run.ok) {
+    return sendJson(res, 400, { success: false, error: run.stderr || run.stdout || 'Failed to create VPN profile.' });
+  }
+  return sendJson(res, 200, { success: true, message: `Created VPN profile "${profile}" (${region}).` });
+}
+
+async function handleVpnLogin(res, profile, body) {
+  const cleanProfile = profile.trim().toLowerCase();
+  const activationCode = String(body?.activationCode || '').trim();
+  if (!PROFILE_RE.test(cleanProfile)) {
+    return sendJson(res, 400, { success: false, error: 'Invalid VPN profile name.' });
+  }
+  if (!activationCode || activationCode.length < 10 || activationCode.length > 128) {
+    return sendJson(res, 400, { success: false, error: 'Invalid ExpressVPN activation code.' });
+  }
+
+  const containerName = `expressvpn-${cleanProfile}`;
+  // Pass activation code strictly via stdin (never argv / shell / logs)
+  const outcome = await new Promise(resolve => {
+    const child = spawn(
+      'docker',
+      ['exec', '-i', containerName, '/opt/expressvpn/bin/expressvpnctl', 'login'],
+      { shell: false, stdio: ['pipe', 'pipe', 'pipe'] }
+    );
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      resolve({ ok: false, error: 'VPN login timed out.' });
+    }, 20000);
+
+    child.stderr.on('data', chunk => {
+      stderr += chunk.toString('utf8');
+    });
+    child.on('error', err => {
+      clearTimeout(timer);
+      resolve({ ok: false, error: err.message });
+    });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (code === 0) resolve({ ok: true });
+      else resolve({ ok: false, error: stderr.trim() || `VPN login exited with code ${code}` });
+    });
+
+    child.stdin.write(`${activationCode}\n`);
+    child.stdin.end();
+  });
+
+  if (!outcome.ok) {
+    return sendJson(res, 400, { success: false, error: outcome.error || 'VPN login failed.' });
+  }
+  return sendJson(res, 200, {
+    success: true,
+    message: `Authenticated VPN profile "${cleanProfile}".`,
+  });
+}
+
+async function handleVpnConnect(res, profile, body) {
+  const cleanProfile = profile.trim().toLowerCase();
+  const rawRegion = String(body?.region || '').trim().toLowerCase();
+  if (!PROFILE_RE.test(cleanProfile)) {
+    return sendJson(res, 400, { success: false, error: 'Invalid VPN profile name.' });
+  }
+  const check = await validateLiveVpnRegion(rawRegion);
+  if (!check.ok || !check.region) {
+    return sendJson(res, 400, { success: false, error: check.error || 'Invalid VPN region.' });
+  }
+  const region = check.region;
+  const containerName = `expressvpn-${cleanProfile}`;
+  const run = await runCmd(
+    'docker',
+    ['exec', containerName, '/opt/expressvpn/bin/expressvpnctl', 'connect', region],
+    25000
+  );
+  if (!run.ok) {
+    return sendJson(res, 400, {
+      success: false,
+      error: run.stderr || run.stdout || `Could not connect "${cleanProfile}" to ${region}.`,
+    });
+  }
+  const inspected = await inspectVpnContainer(containerName, 'running');
+  return sendJson(res, 200, {
+    success: true,
+    message: `Connected "${cleanProfile}" to ${inspected.region || region}.`,
+    exitIp: inspected.exitIp,
+  });
+}
+
+async function handleVpnLogout(res, profile) {
+  const cleanProfile = profile.trim().toLowerCase();
+  if (!PROFILE_RE.test(cleanProfile)) {
+    return sendJson(res, 400, { success: false, error: 'Invalid VPN profile.' });
+  }
+  if (cleanProfile === 'italy') {
+    return sendJson(res, 403, {
+      success: false,
+      error: 'Refused: "italy" (expressvpn-italy) is protected because Mailbox Scanner depends on it.',
+    });
+  }
+  const containerName = `expressvpn-${cleanProfile}`;
+  const dependents = await findDependentContainersForVpn(containerName);
+  if (dependents.length > 0) {
+    return sendJson(res, 409, {
+      success: false,
+      error: `Refused: dependent containers are attached to ${containerName}: ${dependents.join(', ')}`,
+    });
+  }
+  const run = await runCmd(
+    'docker',
+    ['exec', containerName, '/opt/expressvpn/bin/expressvpnctl', 'logout'],
+    15000
+  );
+  if (!run.ok) {
+    return sendJson(res, 400, { success: false, error: run.stderr || 'Logout failed.' });
+  }
+  return sendJson(res, 200, { success: true, message: `Logged out VPN profile "${cleanProfile}".` });
+}
+
+async function handleVpnDelete(res, profile) {
+  const cleanProfile = profile.trim().toLowerCase();
+  if (!PROFILE_RE.test(cleanProfile)) {
+    return sendJson(res, 400, { success: false, error: 'Invalid VPN profile.' });
+  }
+  if (cleanProfile === 'italy') {
+    return sendJson(res, 403, {
+      success: false,
+      error: 'Refused: "italy" (expressvpn-italy) is protected because Mailbox Scanner depends on it.',
+    });
+  }
+  const containerName = `expressvpn-${cleanProfile}`;
+  const dependents = await findDependentContainersForVpn(containerName);
+  if (dependents.length > 0) {
+    return sendJson(res, 409, {
+      success: false,
+      error: `Cannot delete ${containerName} while dependent containers use it: ${dependents.join(', ')}`,
+    });
+  }
+  // Best-effort logout to free ExpressVPN device slot before removal
+  await runCmd(
+    'docker',
+    ['exec', containerName, '/opt/expressvpn/bin/expressvpnctl', 'logout'],
+    10000
+  );
+  await runCmd('docker', ['rm', '-f', containerName], 15000);
+  await runCmd(
+    'docker',
+    ['volume', 'rm', `${containerName}-config`, `${containerName}-data`],
+    15000
+  );
+  return sendJson(res, 200, {
+    success: true,
+    message: `Removed ${containerName} and its dedicated volumes.`,
+  });
+}
+
+async function handleProjectAction(res, target, action, body) {
+  if (!TARGET_RE.test(target)) {
+    return sendJson(res, 400, { success: false, error: 'Invalid project target name.' });
+  }
+  const runtimeType = body?.runtimeType === 'systemd' ? 'systemd' : 'docker';
+  const vpnProfile = typeof body?.vpnProfile === 'string' ? body.vpnProfile.trim().toLowerCase() : '';
+  const confirmProtected = Boolean(body?.confirmProtected);
+
+  if (PROTECTED_WORKLOADS.has(target.toLowerCase()) && !confirmProtected) {
+    return sendJson(res, 403, {
+      success: false,
+      error: `"${target}" is a protected server workload. Explicit confirmation is required before running ${action}.`,
+    });
+  }
+
+  // Fail-closed invariant: refuse starting a VPN-dependent Docker container unless VPN is Connected
+  if (runtimeType === 'docker' && (action === 'start' || action === 'restart') && vpnProfile) {
+    if (!PROFILE_RE.test(vpnProfile)) {
+      return sendJson(res, 400, { success: false, error: 'Invalid VPN profile name.' });
+    }
+    const vpnState = await inspectVpnContainer(`expressvpn-${vpnProfile}`, 'running');
+    if (vpnState.status !== 'connected') {
+      return sendJson(res, 409, {
+        success: false,
+        error: `Fail-closed guard: Refused to ${action} "${target}" because expressvpn-${vpnProfile} is "${vpnState.status}" (must be connected).`,
+      });
+    }
+  }
+
+  if (runtimeType === 'systemd') {
+    const unit = target.endsWith('.service') ? target : `${target}.service`;
+    const run = await runCmd('systemctl', [action, unit], 20000);
+    if (!run.ok) {
+      return sendJson(res, 400, { success: false, error: run.stderr || `systemctl ${action} failed.` });
+    }
+    return sendJson(res, 200, { success: true, message: `Executed systemctl ${action} ${unit}.` });
+  }
+
+  const run = await runCmd('docker', [action, target], 20000);
+  if (!run.ok) {
+    return sendJson(res, 400, { success: false, error: run.stderr || `docker ${action} failed.` });
+  }
+  return sendJson(res, 200, { success: true, message: `Executed docker ${action} ${target}.` });
+}
+
+async function handleProjectLogs(res, target, runtimeType, lines) {
+  if (!TARGET_RE.test(target)) {
+    return sendJson(res, 400, { success: false, error: 'Invalid target name.' });
+  }
+  const safeLines = Math.max(10, Math.min(200, Number(lines) || 80));
+
+  if (runtimeType === 'systemd') {
+    const unit = target.endsWith('.service') ? target : `${target}.service`;
+    const run = await runCmd(
+      'journalctl',
+      ['-u', unit, '-n', String(safeLines), '--no-pager', '--output=short-iso'],
+      10000
+    );
+    if (!run.ok) {
+      return sendJson(res, 400, { success: false, error: run.stderr || 'Failed to read journal logs.' });
+    }
+    return sendJson(res, 200, { success: true, logs: run.stdout });
+  }
+
+  const run = await runCmd('docker', ['logs', '--tail', String(safeLines), target], 10000);
+  if (!run.ok) {
+    return sendJson(res, 400, { success: false, error: run.stderr || 'Failed to read container logs.' });
+  }
+  return sendJson(res, 200, {
+    success: true,
+    logs: [run.stdout, run.stderr].filter(Boolean).join('\n'),
+  });
+}
+
+async function handleProjectEgressCheck(res, containerName) {
+  if (!TARGET_RE.test(containerName)) {
+    return sendJson(res, 400, { success: false, error: 'Invalid container name.' });
+  }
+  const netRes = await runCmd('docker', [
+    'inspect',
+    '--format',
+    '{{.HostConfig.NetworkMode}}',
+    containerName,
+  ]);
+  if (!netRes.ok) {
+    return sendJson(res, 404, { success: false, error: `Container "${containerName}" not found.` });
+  }
+  const networkMode = netRes.stdout.trim();
+
+  // Verify outbound IP from INSIDE the target application container across any base image
+  const probes = [
+    ['exec', containerName, 'curl', '-fsS', '--max-time', '6', 'https://api.ipify.org'],
+    ['exec', containerName, 'wget', '-qO-', '--timeout=6', 'https://api.ipify.org'],
+    [
+      'exec',
+      containerName,
+      'node',
+      '-e',
+      "fetch('https://api.ipify.org').then(r=>r.text()).then(t=>process.stdout.write(t.trim()))",
+    ],
+    [
+      'exec',
+      containerName,
+      'python3',
+      '-c',
+      "import urllib.request; print(urllib.request.urlopen('https://api.ipify.org', timeout=6).read().decode().strip())",
+    ],
+    [
+      'exec',
+      containerName,
+      'bash',
+      '-c',
+      'exec 3<>/dev/tcp/api.ipify.org/80 && printf "GET / HTTP/1.0\\r\\nHost: api.ipify.org\\r\\nConnection: close\\r\\n\\r\\n" >&3 && cat <&3 | tr -d "\\r" | tail -n 1',
+    ],
+  ];
+
+  let exitIp = '';
+  for (const args of probes) {
+    const r = await runCmd('docker', args, 10000);
+    const candidate = (r.stdout || '').trim().split(/\r?\n/).pop()?.trim() || '';
+    if (r.ok && IP_OUTPUT_RE.test(candidate)) {
+      exitIp = candidate;
+      break;
+    }
+  }
+
+  if (!exitIp) {
+    return sendJson(res, 502, {
+      success: false,
+      error: `Could not query outbound IP inside "${containerName}" (container stopped, network disconnected, or blocked).`,
+    });
+  }
+
+  return sendJson(res, 200, {
+    success: true,
+    containerName,
+    exitIp,
+    networkMode,
+    checkedAt: new Date().toISOString(),
+  });
+}
+
+async function handleDomainProbe(res, body) {
+  const port = Number(body?.port);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    return sendJson(res, 400, { success: false, error: 'Port must be an integer between 1024 and 65535.' });
+  }
+  const started = Date.now();
+  try {
+    // Strictly loopback only — prevents SSRF to external or LAN targets
+    const r = await fetch(`http://127.0.0.1:${port}/`, {
+      method: 'HEAD',
+      signal: AbortSignal.timeout(4000),
+      redirect: 'manual',
+    });
+    return sendJson(res, 200, {
+      success: true,
+      port,
+      reachable: true,
+      httpStatus: r.status,
+      latencyMs: Date.now() - started,
+    });
+  } catch {
+    return sendJson(res, 200, {
+      success: true,
+      port,
+      reachable: false,
+      latencyMs: Date.now() - started,
+    });
+  }
+}
+
+function ensureTenantConfigFiles() {
+  const cfgDir = '/home/ab/hosted-tenants/.tenant-configs';
+  fs.mkdirSync(cfgDir, { recursive: true });
+
+  const phpIniPath = path.join(cfgDir, 'php-security.ini');
+  fs.writeFileSync(
+    phpIniPath,
+    [
+      'expose_php = Off',
+      'allow_url_include = Off',
+      'display_errors = Off',
+      'log_errors = On',
+      'open_basedir = /var/www/html:/tmp',
+      'disable_functions = exec,passthru,shell_exec,system,proc_open,popen,pcntl_exec,curl_multi_exec,show_source,highlight_file',
+    ].join('\n') + '\n'
+  );
+
+  const phpApacheConf = path.join(cfgDir, 'php-htaccess.conf');
+  fs.writeFileSync(
+    phpApacheConf,
+    [
+      '<Directory /var/www/html>',
+      '  Options -Indexes +FollowSymLinks',
+      '  AllowOverride All',
+      '  Require all granted',
+      '</Directory>',
+    ].join('\n') + '\n'
+  );
+
+  const staticHttpdConf = path.join(cfgDir, 'static-htaccess.conf');
+  fs.writeFileSync(
+    staticHttpdConf,
+    [
+      'LoadModule rewrite_module modules/mod_rewrite.so',
+      'LoadModule headers_module modules/mod_headers.so',
+      'LoadModule expires_module modules/mod_expires.so',
+      '<Directory "/usr/local/apache2/htdocs">',
+      '  Options -Indexes +FollowSymLinks',
+      '  AllowOverride All',
+      '  Require all granted',
+      '</Directory>',
+    ].join('\n') + '\n'
+  );
+
+  return { phpIniPath, phpApacheConf, staticHttpdConf };
+}
+
+function loadTenantRoutes() {
+  try {
+    if (!fs.existsSync(ROUTES_FILE)) return {};
+    const parsed = JSON.parse(fs.readFileSync(ROUTES_FILE, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveTenantRoute(hostname, targetHost, targetPort, slug) {
+  fs.mkdirSync(TENANT_BASE_DIR, { recursive: true });
+  const routes = loadTenantRoutes();
+  routes[hostname] = {
+    host: targetHost,
+    port: Number(targetPort),
+    slug,
+    updatedAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(ROUTES_FILE, JSON.stringify(routes, null, 2) + '\n', { mode: 0o640 });
+}
+
+async function allocateFreeTenantPort(requestedPort, hostname) {
+  const used = new Set(RESERVED_PORTS);
+  const routes = loadTenantRoutes();
+  for (const [host, entry] of Object.entries(routes)) {
+    if (hostname && host === hostname && entry?.port) return Number(entry.port);
+    if (entry?.port) used.add(Number(entry.port));
+  }
+
+  const psPorts = await runCmd('docker', ['ps', '-a', '--format', '{{.Ports}}'], 5000);
+  if (psPorts.ok) {
+    for (const m of psPorts.stdout.matchAll(/127\.0\.0\.1:(\d+)->/g)) {
+      used.add(Number(m[1]));
+    }
+  }
+
+  if (
+    Number.isInteger(requestedPort) &&
+    requestedPort >= 3200 &&
+    requestedPort <= 3999 &&
+    !used.has(requestedPort)
+  ) {
+    return requestedPort;
+  }
+
+  for (let p = 3200; p <= 3999; p += 1) {
+    if (!used.has(p)) return p;
+  }
+  return null;
+}
+
+function unwrapSingleRootFolder(dir) {
+  const entries = fs
+    .readdirSync(dir, { withFileTypes: true })
+    .filter(e => e.name !== '__MACOSX' && e.name !== '.DS_Store');
+  if (entries.length === 1 && entries[0].isDirectory()) {
+    const nestedDir = path.join(dir, entries[0].name);
+    for (const child of fs.readdirSync(nestedDir)) {
+      fs.renameSync(path.join(nestedDir, child), path.join(dir, child));
+    }
+    fs.rmdirSync(nestedDir);
+  }
+}
+
+function resolveTenantNodeMajor(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return '22';
+  if (s.includes('hydrogen')) return '18';
+  if (s.includes('iron')) return '20';
+  if (s.includes('jod')) return '22';
+  const m = s.match(/(\d{2})/);
+  if (!m) return '22';
+  const n = Number(m[1]);
+  if ([18, 20, 22, 24].includes(n)) return String(n);
+  if (n <= 18) return '18';
+  if (n <= 20) return '20';
+  if (n <= 22) return '22';
+  return '24';
+}
+
+function resolveTenantPythonMinor(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  const m = s.match(/3\.(\d{1,2})/);
+  if (!m) return '3.12';
+  const minor = Number(m[1]);
+  const tag = `3.${minor}`;
+  if (['3.9', '3.10', '3.11', '3.12', '3.13'].includes(tag)) return tag;
+  return minor <= 9 ? '3.9' : '3.13';
+}
+
+function resolveTenantPhpMinor(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  const m = s.match(/8\.(\d)/);
+  if (!m) return '8.3';
+  const tag = `8.${m[1]}`;
+  if (['8.1', '8.2', '8.3', '8.4'].includes(tag)) return tag;
+  return Number(m[1]) <= 1 ? '8.1' : '8.4';
+}
+
+function safeReadText(filePath, maxBytes = 65536) {
+  try {
+    if (!fs.existsSync(filePath)) return '';
+    return fs.readFileSync(filePath, 'utf8').slice(0, maxBytes);
+  } catch {
+    return '';
+  }
+}
+
+function findDjangoWsgiModule(dir) {
+  try {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'venv' || entry.name === '__pycache__') continue;
+      if (fs.existsSync(path.join(dir, entry.name, 'wsgi.py'))) {
+        return `${entry.name}.wsgi:application`;
+      }
+    }
+  } catch {}
+  return '';
+}
+
+function detectPythonAppTarget(dir, framework) {
+  const candidates = ['main.py', 'app.py', 'server.py', 'wsgi.py', 'app/main.py', 'src/main.py'];
+  for (const rel of candidates) {
+    const full = path.join(dir, rel);
+    if (!fs.existsSync(full)) continue;
+    const mod = rel.replace(/\.py$/, '').replace(/\//g, '.');
+    const content = safeReadText(full, 16384);
+    if (framework === 'FastAPI') {
+      const m = content.match(/^(\w+)\s*=\s*FastAPI\s*\(/m);
+      return { file: rel, target: `${mod}:${m ? m[1] : 'app'}` };
+    }
+    if (framework === 'Flask') {
+      const m = content.match(/^(\w+)\s*=\s*Flask\s*\(/m);
+      return { file: rel, target: `${mod}:${m ? m[1] : 'app'}` };
+    }
+    return { file: rel, target: `${mod}:app` };
+  }
+  return { file: 'app.py', target: 'app:app' };
+}
+
+/**
+ * Vercel-style auto-detector on the extracted tenant directory.
+ * Reads .nvmrc, .node-version, package.json, lockfiles, .python-version, runtime.txt,
+ * requirements.txt, pyproject.toml, composer.json, and Dockerfile to select the exact
+ * runtime version image, package manager, install step, build step, and start command.
+ */
+function detectTenantBuildPlan(tenantDir) {
+  const exists = rel => fs.existsSync(path.join(tenantDir, rel));
+
+  // 1. Custom Dockerfile
+  if (exists('Dockerfile')) {
+    const dfText = safeReadText(path.join(tenantDir, 'Dockerfile'));
+    const exposeMatch = dfText.match(/^\s*EXPOSE\s+(\d{2,5})/im);
+    const exposedPort = exposeMatch ? Number(exposeMatch[1]) : exists('package.json') ? 3000 : 8080;
+    return {
+      framework: 'Custom Docker App',
+      runtime: 'docker',
+      runtimeVersion: 'custom',
+      versionSource: 'Dockerfile',
+      packageManager: 'Dockerfile',
+      installCommand: 'Defined in Dockerfile',
+      buildCommand: 'docker build',
+      startCommand: 'Defined in Dockerfile',
+      baseImage: 'Custom Dockerfile',
+      containerPort: exposedPort >= 1 && exposedPort <= 65535 ? exposedPort : 8080,
+      needsDockerBuild: true,
+      useExistingDockerfile: true,
+    };
+  }
+
+  // 2. Node.js / Bun / Next.js / Vite / Astro / CRA
+  if (exists('package.json')) {
+    let pkg = {};
+    try {
+      pkg = JSON.parse(safeReadText(path.join(tenantDir, 'package.json')) || '{}');
+    } catch {
+      pkg = {};
+    }
+    const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
+    const scripts = pkg.scripts || {};
+
+    const isBun =
+      exists('bun.lockb') ||
+      exists('bun.lock') ||
+      (typeof pkg.packageManager === 'string' && pkg.packageManager.startsWith('bun@'));
+    const isPnpm =
+      !isBun &&
+      (exists('pnpm-lock.yaml') ||
+        (typeof pkg.packageManager === 'string' && pkg.packageManager.startsWith('pnpm@')));
+    const isYarn =
+      !isBun &&
+      !isPnpm &&
+      (exists('yarn.lock') ||
+        (typeof pkg.packageManager === 'string' && pkg.packageManager.startsWith('yarn@')));
+
+    const packageManager = isBun ? 'bun' : isPnpm ? 'pnpm' : isYarn ? 'yarn' : 'npm';
+
+    let runtimeVersion = '22';
+    let versionSource = 'default (Node 22 LTS)';
+    const nvmrc = safeReadText(path.join(tenantDir, '.nvmrc')).trim();
+    const nodeVerFile = safeReadText(path.join(tenantDir, '.node-version')).trim();
+    if (isBun) {
+      runtimeVersion = '1';
+      versionSource = 'bun.lock';
+    } else if (nvmrc) {
+      runtimeVersion = resolveTenantNodeMajor(nvmrc);
+      versionSource = `.nvmrc (${nvmrc})`;
+    } else if (nodeVerFile) {
+      runtimeVersion = resolveTenantNodeMajor(nodeVerFile);
+      versionSource = `.node-version (${nodeVerFile})`;
+    } else if (pkg.engines?.node) {
+      runtimeVersion = resolveTenantNodeMajor(pkg.engines.node);
+      versionSource = `package.json engines.node (${pkg.engines.node})`;
+    }
+
+    const baseImage = isBun ? 'oven/bun:1-alpine' : `node:${runtimeVersion}-alpine`;
+    const installCmd = isBun
+      ? 'bun install'
+      : isPnpm
+        ? 'corepack enable && pnpm install --no-frozen-lockfile'
+        : isYarn
+          ? 'corepack enable && yarn install'
+          : exists('package-lock.json')
+            ? 'npm ci --no-audit --no-fund || npm install --no-audit --no-fund'
+            : 'npm install --no-audit --no-fund';
+
+    const hasNext = Boolean(deps.next) || exists('next.config.js') || exists('next.config.mjs') || exists('next.config.ts');
+    const hasVite = Boolean(deps.vite) || exists('vite.config.js') || exists('vite.config.ts') || exists('vite.config.mjs');
+    const hasAstro = Boolean(deps.astro) || exists('astro.config.mjs') || exists('astro.config.ts');
+    const hasCra = Boolean(deps['react-scripts']);
+    const hasServerDep = Boolean(deps.express || deps.fastify || deps.koa || deps.hono || deps['@nestjs/core']);
+
+    if (hasNext) {
+      return {
+        framework: 'Next.js',
+        runtime: isBun ? 'bun' : 'node',
+        runtimeVersion,
+        versionSource,
+        packageManager,
+        installCommand: installCmd,
+        buildCommand: `${packageManager} run build`,
+        startCommand: scripts.start
+          ? `${packageManager} start`
+          : 'npx next start -H 0.0.0.0 -p 3000',
+        baseImage,
+        containerPort: 3000,
+        needsDockerBuild: true,
+        isStaticSpa: false,
+      };
+    }
+
+    if ((hasVite || hasAstro || hasCra) && !hasServerDep && scripts.build) {
+      const staticOutputDir = hasCra ? 'build' : 'dist';
+      return {
+        framework: hasAstro ? 'Astro (Static)' : hasCra ? 'Create React App' : 'Vite (Static SPA)',
+        runtime: isBun ? 'bun' : 'node',
+        runtimeVersion,
+        versionSource,
+        packageManager,
+        installCommand: installCmd,
+        buildCommand: `${packageManager} run build`,
+        startCommand: `Apache HTTPD (${staticOutputDir}/)`,
+        staticOutputDir,
+        baseImage,
+        containerPort: 80,
+        needsDockerBuild: true,
+        isStaticSpa: true,
+      };
+    }
+
+    const fw = deps['@nestjs/core']
+      ? 'NestJS'
+      : deps.express
+        ? 'Express / Node.js'
+        : deps.fastify
+          ? 'Fastify / Node.js'
+          : deps.hono
+            ? 'Hono / Node.js'
+            : 'Node.js';
+
+    let startCommand = '';
+    if (scripts.start) {
+      startCommand = `${packageManager} start`;
+    } else if (pkg.main && exists(pkg.main)) {
+      startCommand = `${isBun ? 'bun' : 'node'} ${pkg.main}`;
+    } else if (exists('server.js')) {
+      startCommand = `${isBun ? 'bun' : 'node'} server.js`;
+    } else if (exists('index.js')) {
+      startCommand = `${isBun ? 'bun' : 'node'} index.js`;
+    } else if (exists('app.js')) {
+      startCommand = `${isBun ? 'bun' : 'node'} app.js`;
+    } else {
+      startCommand = 'npx -y serve -s . -l 8080';
+    }
+
+    return {
+      framework: fw,
+      runtime: isBun ? 'bun' : 'node',
+      runtimeVersion,
+      versionSource,
+      packageManager,
+      installCommand: installCmd,
+      buildCommand: scripts.build ? `${packageManager} run build` : '',
+      startCommand,
+      baseImage,
+      containerPort: 8080,
+      needsDockerBuild: true,
+      isStaticSpa: false,
+    };
+  }
+
+  // 3. Python (Django / FastAPI / Flask / Streamlit / Plain Python)
+  if (
+    exists('requirements.txt') ||
+    exists('pyproject.toml') ||
+    exists('Pipfile') ||
+    exists('manage.py') ||
+    exists('app.py') ||
+    exists('main.py')
+  ) {
+    let runtimeVersion = '3.12';
+    let versionSource = 'default (Python 3.12)';
+    const pyVer = safeReadText(path.join(tenantDir, '.python-version')).trim();
+    const runtimeTxt = safeReadText(path.join(tenantDir, 'runtime.txt')).trim();
+    const pyproject = safeReadText(path.join(tenantDir, 'pyproject.toml'));
+
+    if (pyVer) {
+      runtimeVersion = resolveTenantPythonMinor(pyVer);
+      versionSource = `.python-version (${pyVer})`;
+    } else if (runtimeTxt) {
+      runtimeVersion = resolveTenantPythonMinor(runtimeTxt);
+      versionSource = `runtime.txt (${runtimeTxt})`;
+    } else {
+      const m = pyproject.match(/requires-python\s*=\s*["']([^"']+)["']/i);
+      if (m) {
+        runtimeVersion = resolveTenantPythonMinor(m[1]);
+        versionSource = `pyproject.toml (${m[1]})`;
+      }
+    }
+
+    const reqText = `${safeReadText(path.join(tenantDir, 'requirements.txt'))}\n${pyproject}`.toLowerCase();
+    const isPoetry = exists('poetry.lock');
+    const isPipenv = !isPoetry && exists('Pipfile');
+    const packageManager = isPoetry ? 'poetry' : isPipenv ? 'pipenv' : 'pip';
+
+    let installCmd = '';
+    if (isPoetry) {
+      installCmd = 'pip install --no-cache-dir poetry && poetry config virtualenvs.create false && poetry install --no-interaction --no-ansi --only main';
+    } else if (isPipenv) {
+      installCmd = 'pip install --no-cache-dir pipenv && pipenv install --system --skip-lock';
+    } else if (exists('requirements.txt')) {
+      installCmd = 'pip install --no-cache-dir -r requirements.txt';
+    } else if (exists('pyproject.toml')) {
+      installCmd = 'pip install --no-cache-dir .';
+    }
+
+    let framework = 'Python';
+    let buildCmd = '';
+    let startCommand = 'python3 -m http.server 8080';
+    let extraPip = '';
+
+    if (exists('manage.py')) {
+      framework = 'Django';
+      const wsgiMod = findDjangoWsgiModule(tenantDir);
+      if (!reqText.includes('gunicorn')) extraPip = 'gunicorn';
+      buildCmd = 'python3 manage.py collectstatic --noinput || true';
+      startCommand = wsgiMod
+        ? `gunicorn ${wsgiMod} --bind 0.0.0.0:8080 --workers 2`
+        : 'python3 manage.py runserver 0.0.0.0:8080';
+    } else if (reqText.includes('fastapi')) {
+      framework = 'FastAPI';
+      const detected = detectPythonAppTarget(tenantDir, 'FastAPI');
+      if (!reqText.includes('uvicorn')) extraPip = 'uvicorn';
+      startCommand = `uvicorn ${detected.target} --host 0.0.0.0 --port 8080`;
+    } else if (reqText.includes('flask')) {
+      framework = 'Flask';
+      const detected = detectPythonAppTarget(tenantDir, 'Flask');
+      if (!reqText.includes('gunicorn')) extraPip = 'gunicorn';
+      startCommand = `gunicorn ${detected.target} --bind 0.0.0.0:8080 --workers 2`;
+    } else if (reqText.includes('streamlit')) {
+      framework = 'Streamlit';
+      const entry = exists('app.py') ? 'app.py' : 'main.py';
+      startCommand = `streamlit run ${entry} --server.port=8080 --server.address=0.0.0.0 --server.headless=true`;
+    } else if (exists('app.py')) {
+      startCommand = 'python3 app.py';
+    } else if (exists('main.py')) {
+      startCommand = 'python3 main.py';
+    } else if (exists('server.py')) {
+      startCommand = 'python3 server.py';
+    }
+
+    if (extraPip) {
+      installCmd = installCmd
+        ? `${installCmd} && pip install --no-cache-dir ${extraPip}`
+        : `pip install --no-cache-dir ${extraPip}`;
+    }
+
+    return {
+      framework,
+      runtime: 'python',
+      runtimeVersion,
+      versionSource,
+      packageManager,
+      installCommand: installCmd || 'None',
+      buildCommand: buildCmd,
+      startCommand,
+      baseImage: `python:${runtimeVersion}-slim`,
+      containerPort: 8080,
+      needsDockerBuild: true,
+    };
+  }
+
+  // 4. PHP (Laravel / Composer / Vanilla PHP)
+  const hasPhpFiles = (() => {
+    try {
+      return fs.readdirSync(tenantDir).some(f => f.toLowerCase().endsWith('.php'));
+    } catch {
+      return false;
+    }
+  })();
+
+  if (exists('composer.json') || hasPhpFiles || exists('public/index.php')) {
+    let runtimeVersion = '8.3';
+    let versionSource = 'default (PHP 8.3)';
+    let isLaravel = exists('artisan') && exists('public/index.php');
+    if (exists('composer.json')) {
+      try {
+        const comp = JSON.parse(safeReadText(path.join(tenantDir, 'composer.json')) || '{}');
+        if (comp?.require?.php) {
+          runtimeVersion = resolveTenantPhpMinor(comp.require.php);
+          versionSource = `composer.json (${comp.require.php})`;
+        }
+        if (comp?.require?.['laravel/framework']) isLaravel = true;
+      } catch {}
+    }
+    const usePublicRoot = exists('public/index.php');
+    const needsComposer = exists('composer.json');
+    return {
+      framework: isLaravel ? 'Laravel (PHP)' : needsComposer ? 'PHP + Composer' : 'PHP (Apache)',
+      runtime: 'php',
+      runtimeVersion,
+      versionSource,
+      packageManager: needsComposer ? 'composer' : 'none',
+      installCommand: needsComposer ? 'composer install --no-dev --optimize-autoloader' : 'None',
+      buildCommand: '',
+      startCommand: usePublicRoot ? 'Apache (/var/www/html/public)' : 'Apache (.htaccess enabled)',
+      baseImage: `php:${runtimeVersion}-apache`,
+      containerPort: 80,
+      needsDockerBuild: needsComposer || usePublicRoot,
+      usePublicRoot,
+    };
+  }
+
+  // 5. Static HTML / CSS / JS
+  return {
+    framework: 'Static HTML / CSS / JS',
+    runtime: 'static',
+    runtimeVersion: '2.4',
+    versionSource: 'default',
+    packageManager: 'none',
+    installCommand: 'None',
+    buildCommand: '',
+    startCommand: 'Apache HTTPD (.htaccess enabled)',
+    baseImage: 'httpd:2.4-alpine',
+    containerPort: 80,
+    needsDockerBuild: false,
+  };
+}
+
+function generateTenantDockerfile(plan) {
+  if (plan.runtime === 'node' || plan.runtime === 'bun') {
+    if (plan.isStaticSpa) {
+      const outDir = plan.staticOutputDir || 'dist';
+      return [
+        `FROM ${plan.baseImage} AS builder`,
+        'WORKDIR /app',
+        'COPY . .',
+        `RUN ${plan.installCommand}`,
+        `RUN ${plan.buildCommand}`,
+        '',
+        'FROM httpd:2.4-alpine',
+        'RUN sed -i "s/^#LoadModule rewrite_module/LoadModule rewrite_module/" /usr/local/apache2/conf/httpd.conf \\',
+        '  && sed -i "s/AllowOverride None/AllowOverride All/g" /usr/local/apache2/conf/httpd.conf',
+        `COPY --from=builder /app/${outDir}/ /usr/local/apache2/htdocs/`,
+        'RUN if [ ! -f /usr/local/apache2/htdocs/.htaccess ]; then printf "RewriteEngine On\\nRewriteBase /\\nRewriteCond %%{REQUEST_FILENAME} !-f\\nRewriteCond %%{REQUEST_FILENAME} !-d\\nRewriteRule . /index.html [L]\\n" > /usr/local/apache2/htdocs/.htaccess; fi',
+        'EXPOSE 80',
+        'CMD ["httpd-foreground"]',
+      ].join('\n') + '\n';
+    }
+
+    const lines = [
+      `FROM ${plan.baseImage}`,
+      'WORKDIR /app',
+      'COPY . .',
+      `RUN ${plan.installCommand}`,
+    ];
+    if (plan.buildCommand) {
+      lines.push(`RUN ${plan.buildCommand}`);
+    }
+    lines.push(
+      `ENV NODE_ENV=production PORT=${plan.containerPort} HOST=0.0.0.0 HOSTNAME=0.0.0.0`,
+      `EXPOSE ${plan.containerPort}`,
+      `CMD ["sh", "-c", ${JSON.stringify(plan.startCommand)}]`
+    );
+    return lines.join('\n') + '\n';
+  }
+
+  if (plan.runtime === 'python') {
+    const lines = [
+      `FROM ${plan.baseImage}`,
+      'WORKDIR /app',
+      'ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PORT=8080',
+      'COPY . .',
+    ];
+    if (plan.installCommand && plan.installCommand !== 'None') {
+      lines.push(`RUN ${plan.installCommand}`);
+    }
+    if (plan.buildCommand) {
+      lines.push(`RUN ${plan.buildCommand}`);
+    }
+    lines.push(
+      'EXPOSE 8080',
+      `CMD ["sh", "-c", ${JSON.stringify(plan.startCommand)}]`
+    );
+    return lines.join('\n') + '\n';
+  }
+
+  if (plan.runtime === 'php') {
+    const docRoot = plan.usePublicRoot ? '/var/www/html/public' : '/var/www/html';
+    const lines = [
+      `FROM ${plan.baseImage}`,
+      'WORKDIR /var/www/html',
+      'RUN a2enmod rewrite headers expires',
+    ];
+    if (plan.packageManager === 'composer') {
+      lines.push('COPY --from=composer:2 /usr/bin/composer /usr/bin/composer');
+    }
+    lines.push('COPY . .');
+    if (plan.packageManager === 'composer') {
+      lines.push('RUN composer install --no-dev --optimize-autoloader --no-interaction || true');
+    }
+    if (plan.usePublicRoot) {
+      lines.push(
+        `RUN sed -ri -e 's!/var/www/html!${docRoot}!g' /etc/apache2/sites-available/*.conf /etc/apache2/apache2.conf`
+      );
+    }
+    lines.push('EXPOSE 80', 'CMD ["apache2-foreground"]');
+    return lines.join('\n') + '\n';
+  }
+
+  return '';
+}
+
+async function handleDeployZip(res, body) {
+  const slug = String(body?.slug || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  const engine = body?.engine === 'onshore' ? 'onshore' : 'offshore';
+  const rawStack = String(body?.stackType || 'static').trim().toLowerCase();
+  const zipBase64 = typeof body?.zipBase64 === 'string' ? body.zipBase64 : '';
+  const hostname = String(body?.hostname || '').trim().toLowerCase();
+  const vpnProfile = String(body?.vpnProfile || '').trim().toLowerCase();
+  const requestedPort = Number(body?.internalPort);
+
+  if (!SLUG_RE.test(slug) || !zipBase64) {
+    return sendJson(res, 400, { success: false, ok: false, error: 'Missing valid slug or zipBase64 payload.' });
+  }
+  if (isProtectedWorkload(slug)) {
+    return sendJson(res, 403, { success: false, ok: false, error: `Slug "${slug}" is reserved.` });
+  }
+  if (hostname && !HOSTNAME_RE.test(hostname)) {
+    return sendJson(res, 400, { success: false, ok: false, error: 'Invalid hostname format.' });
+  }
+  if (vpnProfile) {
+    if (!PROFILE_RE.test(vpnProfile)) {
+      return sendJson(res, 400, { success: false, ok: false, error: 'Invalid VPN profile name.' });
+    }
+    if (vpnProfile === 'italy' || PROTECTED_WORKLOADS.has(`expressvpn-${vpnProfile}`)) {
+      return sendJson(res, 403, {
+        success: false,
+        ok: false,
+        error: 'Cannot attach tenant containers to protected expressvpn-italy (used by Mailbox Scanner). Create a dedicated tenant location profile first.',
+      });
+    }
+  }
+
+  const tenantBase = '/home/ab/hosted-tenants';
+  const tenantDir = path.resolve(tenantBase, slug);
+  if (!tenantDir.startsWith(path.resolve(tenantBase) + path.sep)) {
+    return sendJson(res, 400, { success: false, ok: false, error: 'Invalid tenant directory path.' });
+  }
+
+  const zipPath = path.join('/tmp', `${slug}-${Date.now()}.zip`);
+
+  try {
+    fs.writeFileSync(zipPath, Buffer.from(zipBase64, 'base64'));
+
+    // Defense-in-depth host-side Zip Slip & symlink verification before extraction
+    const listCheck = await runCmd('unzip', ['-Z', '-1', zipPath], 10000);
+    if (!listCheck.ok) {
+      return sendJson(res, 400, { success: false, ok: false, error: 'Invalid or corrupt ZIP archive.' });
+    }
+    const zipEntries = listCheck.stdout.split('\n').filter(Boolean);
+    for (const entry of zipEntries) {
+      if (entry.startsWith('/') || entry.includes('\\') || entry.split('/').includes('..')) {
+        return sendJson(res, 400, { success: false, ok: false, error: `Blocked unsafe ZIP path: ${entry}` });
+      }
+    }
+    const modeCheck = await runCmd('unzip', ['-Z', zipPath], 10000);
+    if (modeCheck.ok && modeCheck.stdout.split('\n').some(line => line.trimStart().startsWith('l'))) {
+      return sendJson(res, 400, { success: false, ok: false, error: 'Blocked symlink entry inside ZIP archive.' });
+    }
+
+    fs.rmSync(tenantDir, { recursive: true, force: true });
+    fs.mkdirSync(tenantDir, { recursive: true });
+    const extractRes = await runCmd('unzip', ['-o', '-q', zipPath, '-d', tenantDir], 30000);
+    if (!extractRes.ok) {
+      return sendJson(res, 500, { success: false, ok: false, error: extractRes.stderr || 'Failed to extract ZIP.' });
+    }
+    unwrapSingleRootFolder(tenantDir);
+  } finally {
+    try { fs.unlinkSync(zipPath); } catch {}
+  }
+
+  // Auto-detect exact project framework, runtime version, package manager, & build/start commands
+  const plan = detectTenantBuildPlan(tenantDir);
+  const publicBuildPlan = {
+    framework: plan.framework,
+    runtime: plan.runtime,
+    runtimeVersion: plan.runtimeVersion,
+    versionSource: plan.versionSource,
+    packageManager: plan.packageManager,
+    installCommand: plan.installCommand,
+    buildCommand: plan.buildCommand,
+    startCommand: plan.startCommand,
+    baseImage: plan.baseImage,
+    ...(plan.staticOutputDir ? { staticOutputDir: plan.staticOutputDir } : {}),
+  };
+
+  if (engine === 'onshore') {
+    const owner = (process.env.WASMER_OWNER || '').trim();
+    const token = (process.env.WASMER_TOKEN || '').trim();
+    if (!token || !owner) {
+      fs.rmSync(tenantDir, { recursive: true, force: true });
+      return sendJson(res, 400, { success: false, ok: false, error: 'WASMER_TOKEN / WASMER_OWNER not configured on Ubuntu host.' });
+    }
+    const effectiveStack = plan.runtime !== 'static' ? plan.runtime : rawStack;
+    const pkg =
+      effectiveStack === 'php' ? 'wasmer/php' :
+      effectiveStack === 'python' ? 'wasmer/python' :
+      effectiveStack === 'node' || effectiveStack === 'nodejs' ? 'wasmer/winterjs' :
+      'wasmer/static-web-server';
+
+    fs.writeFileSync(
+      path.join(tenantDir, 'app.yaml'),
+      `kind: wasmer.io/App.v0\nowner: ${owner}\nname: ${slug}\npackage: ${pkg}\n`
+    );
+
+    const out = await runCmd('wasmer', ['deploy', '--non-interactive', '--build-remote'], {
+      cwd: tenantDir,
+      env: { WASMER_TOKEN: token },
+      timeoutMs: 120000,
+    });
+    fs.rmSync(tenantDir, { recursive: true, force: true });
+    if (!out.ok) {
+      return sendJson(res, 500, { success: false, ok: false, error: out.stderr || out.stdout || 'wasmer deploy failed' });
+    }
+    return sendJson(res, 200, {
+      success: true,
+      ok: true,
+      engine: 'ubuntu_wasmer_cli',
+      url: `https://${slug}.wasmer.app`,
+      buildPlan: publicBuildPlan,
+      output: out.stdout.slice(0, 500),
+    });
+  }
+
+  // Offshore hardened Docker deployment
+  const internalPort = await allocateFreeTenantPort(requestedPort, hostname);
+  if (!internalPort) {
+    return sendJson(res, 503, { success: false, ok: false, error: 'No free tenant ports available (3200-3999).' });
+  }
+
+  // Fail-closed VPN readiness verification when a custom location profile is requested
+  if (vpnProfile) {
+    const vpnStatus = await runCmd(
+      'docker',
+      ['exec', `expressvpn-${vpnProfile}`, '/opt/expressvpn/bin/expressvpnctl', 'status'],
+      10000
+    );
+    if (!vpnStatus.ok || !/connected to/i.test(vpnStatus.stdout)) {
+      return sendJson(res, 503, {
+        success: false,
+        ok: false,
+        error: `Fail-closed block: location profile "expressvpn-${vpnProfile}" is not connected.`,
+      });
+    }
+  }
+
+  const containerName = `tenant-${slug}`;
+  await runCmd('docker', ['rm', '-f', containerName], 15000);
+
+  const { phpIniPath, phpApacheConf, staticHttpdConf } = ensureTenantConfigFiles();
+
+  let image = plan.baseImage;
+  let containerPort = plan.containerPort || 80;
+  let mountTarget = '';
+  let extraVolumes = [];
+  let containerCmd = [];
+  let buildLog = '';
+
+  if (plan.needsDockerBuild) {
+    const customImg = `tenant-img-${slug}:latest`;
+    // Always ensure stale Windows/macOS node_modules or .venv inside ZIP do not pollute Linux container builds
+    const dockerIgnorePath = path.join(tenantDir, '.dockerignore');
+    if (!fs.existsSync(dockerIgnorePath)) {
+      fs.writeFileSync(
+        dockerIgnorePath,
+        ['node_modules', '.next', '.venv', 'venv', '__pycache__', '.git', '.DS_Store', '.ish.Dockerfile'].join('\n') + '\n'
+      );
+    }
+
+    const buildArgs = ['build', '-t', customImg];
+    if (!plan.useExistingDockerfile) {
+      const genPath = path.join(tenantDir, '.ish.Dockerfile');
+      fs.writeFileSync(genPath, generateTenantDockerfile(plan));
+      buildArgs.push('-f', genPath);
+    }
+    buildArgs.push(tenantDir);
+
+    const buildRes = await runCmd('docker', buildArgs, {
+      timeoutMs: 240000,
+      env: { DOCKER_BUILDKIT: '1' },
+    });
+    buildLog = [buildRes.stdout, buildRes.stderr].filter(Boolean).join('\n').slice(-6000);
+    if (!buildRes.ok) {
+      return sendJson(res, 500, {
+        success: false,
+        ok: false,
+        buildPlan: publicBuildPlan,
+        buildLog,
+        error: `Auto-build failed for ${plan.framework} (${plan.baseImage}): ${(buildRes.stderr || buildRes.stdout || 'docker build error').slice(-400)}`,
+      });
+    }
+
+    image = customImg;
+    if (plan.runtime === 'php') {
+      extraVolumes = [
+        '-v', `${phpIniPath}:/usr/local/etc/php/conf.d/99-tenant-security.ini:ro`,
+        '-v', `${phpApacheConf}:/etc/apache2/conf-enabled/99-tenant-htaccess.conf:ro`,
+      ];
+    }
+  } else if (plan.runtime === 'php') {
+    image = plan.baseImage;
+    containerPort = 80;
+    mountTarget = '/var/www/html';
+    extraVolumes = [
+      '-v', `${phpIniPath}:/usr/local/etc/php/conf.d/99-tenant-security.ini:ro`,
+      '-v', `${phpApacheConf}:/etc/apache2/conf-enabled/99-tenant-htaccess.conf:ro`,
+    ];
+    containerCmd = [
+      'sh',
+      '-c',
+      'a2enmod rewrite headers expires >/dev/null 2>&1 || true; exec apache2-foreground',
+    ];
+  } else {
+    // Static HTML/CSS/JS
+    image = 'httpd:2.4-alpine';
+    containerPort = 80;
+    mountTarget = '/usr/local/apache2/htdocs';
+    extraVolumes = ['-v', `${staticHttpdConf}:/usr/local/apache2/conf/extra/tenant-htaccess.conf:ro`];
+    containerCmd = [
+      'sh',
+      '-c',
+      'grep -q tenant-htaccess.conf /usr/local/apache2/conf/httpd.conf || echo "Include conf/extra/tenant-htaccess.conf" >> /usr/local/apache2/conf/httpd.conf; exec httpd-foreground',
+    ];
+  }
+
+  const memLimit = plan.needsDockerBuild && !plan.isStaticSpa ? '512m' : '256m';
+  const cpuLimit = plan.needsDockerBuild && !plan.isStaticSpa ? '0.75' : '0.5';
+
+  const dockerArgs = [
+    'run', '-d',
+    '--name', containerName,
+    '--restart', 'unless-stopped',
+    '--cap-drop=ALL',
+    '--security-opt=no-new-privileges:true',
+    `--memory=${memLimit}`,
+    `--cpus=${cpuLimit}`,
+    '--pids-limit=128',
+  ];
+
+  if (mountTarget) {
+    dockerArgs.push('-v', `${tenantDir}:${mountTarget}`);
+  }
+  dockerArgs.push(...extraVolumes);
+
+  if (vpnProfile) {
+    dockerArgs.push('--network', `container:expressvpn-${vpnProfile}`);
+  } else {
+    dockerArgs.push('--network', 'host-tenants-net', '-p', `127.0.0.1:${internalPort}:${containerPort}`);
+  }
+
+  dockerArgs.push(image, ...containerCmd);
+  const runRes = await runCmd('docker', dockerArgs, 90000);
+  if (!runRes.ok) {
+    return sendJson(res, 500, {
+      success: false,
+      ok: false,
+      buildPlan: publicBuildPlan,
+      error: runRes.stderr || 'Failed to start tenant container.',
+    });
+  }
+
+  if (hostname && !vpnProfile) {
+    saveTenantRoute(hostname, '127.0.0.1', internalPort, slug);
+  }
+
+  return sendJson(res, 200, {
+    success: true,
+    ok: true,
+    engine: 'ubuntu_docker',
+    containerName,
+    internalPort: vpnProfile ? null : internalPort,
+    vpnAttached: Boolean(vpnProfile),
+    buildPlan: publicBuildPlan,
+    ...(buildLog ? { buildLog } : {}),
+    url: hostname && !vpnProfile ? `https://${hostname}` : `http://127.0.0.1:${internalPort}`,
+  });
+}
+
+async function handleTunnelConnect(res, body) {
+  const key = String(body?.accountKey || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, '')
+    .slice(0, 24);
+  const tunnelToken = typeof body?.tunnelToken === 'string' ? body.tunnelToken.trim() : '';
+
+  if (!key || key.length < 3 || tunnelToken.length < 20) {
+    return sendJson(res, 400, {
+      success: false,
+      error: 'Valid accountKey and tunnelToken are required.',
+    });
+  }
+
+  const containerName = `cf-pool-${key}`;
+  if (isProtectedWorkload(containerName)) {
+    return sendJson(res, 403, { success: false, error: 'Protected workload name.' });
+  }
+
+  await runCmd('docker', ['rm', '-f', containerName], 15000);
+
+  // Pass TUNNEL_TOKEN solely through child env (`-e TUNNEL_TOKEN` without `=value` keeps it out of argv/ps)
+  const runRes = await runCmd(
+    'docker',
+    [
+      'run',
+      '-d',
+      '--name',
+      containerName,
+      '--restart',
+      'unless-stopped',
+      '--network',
+      'host',
+      '--cap-drop=ALL',
+      '--security-opt=no-new-privileges:true',
+      '--memory=128m',
+      '--cpus=0.25',
+      '-e',
+      'TUNNEL_TOKEN',
+      'cloudflare/cloudflared:latest',
+      'tunnel',
+      '--no-autoupdate',
+      'run',
+    ],
+    {
+      timeoutMs: 90000,
+      env: { TUNNEL_TOKEN: tunnelToken },
+    }
+  );
+
+  if (!runRes.ok) {
+    return sendJson(res, 500, {
+      success: false,
+      error: 'Could not start extra Cloudflare Tunnel connector container on Ubuntu.',
+    });
+  }
+
+  return sendJson(res, 200, {
+    success: true,
+    containerName,
+  });
+}
+
+const CONSOLE_HOME_DIR = process.env.HOME || '/home/ab';
+const MAX_CONSOLE_OUTPUT_BYTES = 64 * 1024;
+const BLOCKED_CONSOLE_PATTERNS = [
+  { re: /\/etc\/cloudflared\/token/i, reason: 'Access to /etc/cloudflared/token is blocked.' },
+  { re: /\/etc\/ish-host-agent/i, reason: 'Access to /etc/ish-host-agent secrets is blocked.' },
+  { re: /\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+\/(?:\s|$|\*)/i, reason: 'Destructive root rm command is blocked.' },
+  { re: /\b(mkfs|dd\s+if=|shutdown|reboot|poweroff|halt|init\s+0)\b/i, reason: 'Host power/disk-destructive command is blocked.' },
+  { re: /:\(\)\s*\{/, reason: 'Fork bomb pattern is blocked.' },
+  {
+    re: /\b(docker\s+(stop|rm|kill|restart)|systemctl\s+(stop|restart|disable|mask))\b[^\n;]*\b(kopi|kopi_broker_|cloudflared|mailbox-scanner|expressvpn-italy|nginx|ssh|sshd|ish-host-agent)\b/i,
+    reason: 'Protected server workloads cannot be stopped or modified from the web console.',
+  },
+];
+
+function validateConsoleCommand(cmd) {
+  const trimmed = String(cmd || '').trim();
+  if (!trimmed) return 'Command cannot be empty.';
+  if (trimmed.length > 2000) return 'Command exceeds 2000 character limit.';
+  if (/[\0]/.test(trimmed)) return 'Invalid null byte in command.';
+  for (const rule of BLOCKED_CONSOLE_PATTERNS) {
+    if (rule.re.test(trimmed)) return rule.reason;
+  }
+  return null;
+}
+
+function resolveConsoleCwd(rawCwd) {
+  const candidate = typeof rawCwd === 'string' && rawCwd.trim()
+    ? rawCwd.trim().replace(/^~(?=\/|$)/, CONSOLE_HOME_DIR)
+    : CONSOLE_HOME_DIR;
+  try {
+    const resolved = path.resolve(CONSOLE_HOME_DIR, candidate);
+    const stat = fs.statSync(resolved);
+    if (stat.isDirectory()) return fs.realpathSync(resolved);
+  } catch {
+    // Fallback to home dir if requested directory no longer exists
+  }
+  return CONSOLE_HOME_DIR;
+}
+
+function redactAgentSecrets(text) {
+  let out = String(text || '');
+  if (AUTH_TOKEN) out = out.split(AUTH_TOKEN).join('[REDACTED]');
+  if (SIGNING_SECRET) out = out.split(SIGNING_SECRET).join('[REDACTED]');
+  return out;
+}
+
+async function handleConsoleExec(res, body) {
+  const command = typeof body?.command === 'string' ? body.command.trim() : '';
+  const blockErr = validateConsoleCommand(command);
+  if (blockErr) {
+    return sendJson(res, 403, { success: false, blocked: true, error: blockErr });
+  }
+
+  const cwd = resolveConsoleCwd(body?.cwd);
+  const timeoutMs = Math.max(3000, Math.min(60000, Number(body?.timeoutMs) || 25000));
+  const started = Date.now();
+
+  // Handle pure `cd <dir>` directly so the web terminal tracks working directory cleanly
+  const pureCdMatch = command.match(/^cd(?:\s+([^;&|`$()<>]+))?$/);
+  if (pureCdMatch) {
+    const rawTarget = (pureCdMatch[1] || '').trim().replace(/^['"]|['"]$/g, '') || CONSOLE_HOME_DIR;
+    const expanded = rawTarget.replace(/^~(?=\/|$)/, CONSOLE_HOME_DIR);
+    const nextPath = path.resolve(cwd, expanded);
+    try {
+      const stat = fs.statSync(nextPath);
+      if (!stat.isDirectory()) {
+        return sendJson(res, 200, {
+          success: true,
+          cwd,
+          nextCwd: cwd,
+          exitCode: 1,
+          stdout: '',
+          stderr: `cd: not a directory: ${rawTarget}\n`,
+          durationMs: Date.now() - started,
+          truncated: false,
+        });
+      }
+      const realNext = fs.realpathSync(nextPath);
+      return sendJson(res, 200, {
+        success: true,
+        cwd,
+        nextCwd: realNext,
+        exitCode: 0,
+        stdout: '',
+        stderr: '',
+        durationMs: Date.now() - started,
+        truncated: false,
+      });
+    } catch {
+      return sendJson(res, 200, {
+        success: true,
+        cwd,
+        nextCwd: cwd,
+        exitCode: 1,
+        stdout: '',
+        stderr: `cd: no such directory: ${rawTarget}\n`,
+        durationMs: Date.now() - started,
+        truncated: false,
+      });
+    }
+  }
+
+  // Strip sensitive agent credentials from child shell environment
+  const childEnv = { ...process.env };
+  delete childEnv.HOST_AGENT_TOKEN;
+  delete childEnv.HOST_AGENT_SECRET;
+  delete childEnv.WASMER_TOKEN;
+  childEnv.HOME = CONSOLE_HOME_DIR;
+  childEnv.TERM = 'dumb';
+  childEnv.PATH = `${path.dirname(process.execPath)}:${CONSOLE_HOME_DIR}/.wasmer/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`;
+
+  return await new Promise(resolve => {
+    const child = spawn('/bin/bash', ['-c', command], {
+      cwd,
+      env: childEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let totalBytes = 0;
+    let truncated = false;
+    let timedOut = false;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill('SIGKILL');
+      } catch {}
+    }, timeoutMs);
+
+    const appendChunk = (target, chunk) => {
+      const text = chunk.toString('utf8');
+      if (totalBytes >= MAX_CONSOLE_OUTPUT_BYTES) {
+        truncated = true;
+        return target;
+      }
+      const remaining = MAX_CONSOLE_OUTPUT_BYTES - totalBytes;
+      if (Buffer.byteLength(text, 'utf8') > remaining) {
+        truncated = true;
+        totalBytes = MAX_CONSOLE_OUTPUT_BYTES;
+        return target + text.slice(0, remaining);
+      }
+      totalBytes += Buffer.byteLength(text, 'utf8');
+      return target + text;
+    };
+
+    child.stdout.on('data', chunk => {
+      stdout = appendChunk(stdout, chunk);
+    });
+    child.stderr.on('data', chunk => {
+      stderr = appendChunk(stderr, chunk);
+    });
+
+    child.on('error', err => {
+      clearTimeout(timer);
+      sendJson(res, 500, {
+        success: false,
+        error: err?.message || 'Failed to spawn command.',
+      });
+      resolve();
+    });
+
+    child.on('close', code => {
+      clearTimeout(timer);
+      const finalStderr = timedOut
+        ? `${stderr}${stderr && !stderr.endsWith('\n') ? '\n' : ''}[Command timed out after ${Math.round(timeoutMs / 1000)}s]\n`
+        : stderr;
+      sendJson(res, 200, {
+        success: true,
+        cwd,
+        nextCwd: cwd,
+        exitCode: timedOut ? 124 : Number.isInteger(code) ? code : 1,
+        stdout: redactAgentSecrets(stdout),
+        stderr: redactAgentSecrets(finalStderr),
+        durationMs: Date.now() - started,
+        truncated,
+      });
+      resolve();
+    });
+  });
+}
+
+// ============================================================================
+// Admin-Owned Private Server Apps (Kopi, Mailbox Scanner, ExpressVPN Italy & Diagnostic)
+// ============================================================================
+const ADMIN_APP_PATHS = {
+  kopi: '/home/ab/kopi',
+  'mailbox-scanner': '/home/ab/mymailboxscanner',
+};
+
+const ADMIN_PRESERVED_ENTRIES = new Set([
+  '.env',
+  '.env.local',
+  '.env.production',
+  '.env.development',
+  '.git',
+  'node_modules',
+  '.next',
+  'data',
+  'logs',
+  'backups',
+]);
+
+function readPkgMeta(dirPath) {
+  try {
+    const raw = fs.readFileSync(path.join(dirPath, 'package.json'), 'utf8');
+    const pkg = JSON.parse(raw);
+    return {
+      name: String(pkg.name || ''),
+      version: String(pkg.version || ''),
+      description: String(pkg.description || ''),
+    };
+  } catch {
+    return { name: '', version: '', description: '' };
+  }
+}
+
+async function readSystemdDetails(unit) {
+  const res = await runCmd('systemctl', [
+    'show',
+    '-p',
+    'ActiveState,SubState,MainPID,MemoryCurrent,ActiveEnterTimestamp',
+    unit,
+  ]);
+  const out = { activeState: 'unknown', subState: 'unknown', mainPid: 0, memoryMb: null, startedAt: '' };
+  if (!res.ok) return out;
+  for (const line of res.stdout.split('\n')) {
+    const idx = line.indexOf('=');
+    if (idx === -1) continue;
+    const k = line.slice(0, idx).trim();
+    const v = line.slice(idx + 1).trim();
+    if (k === 'ActiveState') out.activeState = v;
+    if (k === 'SubState') out.subState = v;
+    if (k === 'MainPID') out.mainPid = Number(v) || 0;
+    if (k === 'MemoryCurrent') {
+      const bytes = Number(v);
+      if (Number.isFinite(bytes) && bytes > 0 && bytes < 1e15) {
+        out.memoryMb = Math.round(bytes / (1024 * 1024));
+      }
+    }
+    if (k === 'ActiveEnterTimestamp') out.startedAt = v;
+  }
+  return out;
+}
+
+async function readGitMeta(dirPath) {
+  if (!fs.existsSync(path.join(dirPath, '.git'))) {
+    return { isGit: false, branch: '', remote: '', dirtyCount: 0, lastCommit: '' };
+  }
+  const [branchRes, remoteRes, statusRes, logRes] = await Promise.all([
+    runCmd('git', ['-C', dirPath, 'branch', '--show-current'], 5000),
+    runCmd('git', ['-C', dirPath, 'remote', 'get-url', 'origin'], 5000),
+    runCmd('git', ['-C', dirPath, 'status', '--porcelain'], 5000),
+    runCmd('git', ['-C', dirPath, 'log', '-1', '--format=%h %s (%cr)'], 5000),
+  ]);
+  const dirtyLines = statusRes.ok ? statusRes.stdout.trim().split('\n').filter(Boolean).length : 0;
+  return {
+    isGit: true,
+    branch: branchRes.ok ? branchRes.stdout.trim() : '',
+    remote: remoteRes.ok ? remoteRes.stdout.trim() : '',
+    dirtyCount: dirtyLines,
+    lastCommit: logRes.ok ? logRes.stdout.trim() : '',
+  };
+}
+
+async function gracefulRestartKopi() {
+  const details = await readSystemdDetails('kopi.service');
+  if (!details.mainPid || details.mainPid <= 1) {
+    return { ok: false, error: 'kopi.service is not running (no MainPID). Restart via ssh: sudo systemctl restart kopi.' };
+  }
+  try {
+    process.kill(details.mainPid, 'SIGTERM');
+  } catch (err) {
+    return { ok: false, error: `Could not signal kopi PID ${details.mainPid}: ${err?.message || err}` };
+  }
+  // Wait briefly for systemd Restart=always (RestartSec=5) to respawn kopi
+  await new Promise(r => setTimeout(r, 6500));
+  const after = await readSystemdDetails('kopi.service');
+  return {
+    ok: after.activeState === 'active',
+    previousPid: details.mainPid,
+    newPid: after.mainPid,
+    activeState: after.activeState,
+    message:
+      after.activeState === 'active'
+        ? `Kopi restarted cleanly (PID ${details.mainPid} -> ${after.mainPid}).`
+        : `Signaled Kopi (PID ${details.mainPid}); current systemd state: ${after.activeState}/${after.subState}.`,
+  };
+}
+
+async function rebuildAndRecreateMailboxScanner() {
+  const dir = ADMIN_APP_PATHS['mailbox-scanner'];
+  const vpnState = await inspectVpnContainer('expressvpn-italy', 'running');
+  if (vpnState.status !== 'connected') {
+    return {
+      ok: false,
+      error: `Fail-closed guard: expressvpn-italy is "${vpnState.status}" (must be connected before rebuilding/starting mailbox-scanner).`,
+    };
+  }
+
+  const secretEnvFile = fs.existsSync(path.join(dir, '.env.production'))
+    ? path.join(dir, '.env.production')
+    : path.join(dir, '.env');
+  const runtimeEnvFile = path.join(dir, '.env');
+
+  if (!fs.existsSync(runtimeEnvFile)) {
+    return { ok: false, error: 'Missing /home/ab/mymailboxscanner/.env required for container mount.' };
+  }
+
+  const buildArgs = ['build', '-t', 'mailbox-scanner:1.0'];
+  if (fs.existsSync(secretEnvFile)) {
+    buildArgs.push('--secret', `id=app_env,src=${secretEnvFile}`);
+  }
+  buildArgs.push(dir);
+
+  const buildRes = await runCmd('docker', buildArgs, {
+    timeoutMs: 300000,
+    env: { DOCKER_BUILDKIT: '1' },
+  });
+  const buildLog = [buildRes.stdout, buildRes.stderr].filter(Boolean).join('\n').slice(-16000);
+  if (!buildRes.ok) {
+    return { ok: false, error: 'Docker build failed for mailbox-scanner:1.0.', output: buildLog };
+  }
+
+  // Stop & recreate container attached strictly to expressvpn-italy's network namespace
+  await runCmd('docker', ['stop', '-t', '15', 'mailbox-scanner'], 25000);
+  await runCmd('docker', ['rm', '-f', 'mailbox-scanner'], 15000);
+
+  const runRes = await runCmd(
+    'docker',
+    [
+      'run',
+      '-d',
+      '--name',
+      'mailbox-scanner',
+      '--network',
+      'container:expressvpn-italy',
+      '-v',
+      `${runtimeEnvFile}:/app/.env`,
+      'mailbox-scanner:1.0',
+    ],
+    30000
+  );
+  if (!runRes.ok) {
+    return {
+      ok: false,
+      error: `Image built, but failed to start mailbox-scanner container: ${runRes.stderr || 'unknown error'}`,
+      output: buildLog,
+    };
+  }
+
+  return {
+    ok: true,
+    message: 'Rebuilt mailbox-scanner:1.0 and started container on expressvpn-italy network.',
+    output: buildLog,
+  };
+}
+
+function copyDirectoryPreserving(srcDir, destDir) {
+  const entries = fs.readdirSync(srcDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (ADMIN_PRESERVED_ENTRIES.has(entry.name)) continue;
+    const srcPath = path.join(srcDir, entry.name);
+    const destPath = path.join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      fs.mkdirSync(destPath, { recursive: true });
+      copyDirectoryPreserving(srcPath, destPath);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, destPath);
+    }
+  }
+}
+
+async function extractAdminZipUpdate(appId, zipBase64) {
+  const targetDir = ADMIN_APP_PATHS[appId];
+  if (!targetDir || !fs.existsSync(targetDir)) {
+    return { ok: false, error: `App directory not found for ${appId}.` };
+  }
+
+  const rawBuf = Buffer.from(zipBase64, 'base64');
+  if (rawBuf.length < 32 || rawBuf.length > 52 * 1024 * 1024) {
+    return { ok: false, error: 'ZIP must be between 32 bytes and 50 MB.' };
+  }
+
+  const stamp = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  const tmpZip = path.join(os.tmpdir(), `admin-app-${appId}-${stamp}.zip`);
+  const stageDir = path.join(os.tmpdir(), `admin-app-${appId}-${stamp}-stage`);
+
+  try {
+    fs.writeFileSync(tmpZip, rawBuf);
+    fs.mkdirSync(stageDir, { recursive: true });
+
+    // Safe Python extraction rejecting path traversal & symlinks
+    const pyScript = [
+      'import os, sys, zipfile',
+      'zpath, outdir = sys.argv[1], os.path.realpath(sys.argv[2])',
+      'total = 0',
+      'with zipfile.ZipFile(zpath, "r") as zf:',
+      '  for info in zf.infolist():',
+      '    if (info.external_attr >> 16) & 0o170000 == 0o120000:',
+      '      raise RuntimeError("Symlink entry blocked: " + info.filename)',
+      '    name = info.filename.replace("\\\\", "/")',
+      '    if name.startswith("/") or ".." in name.split("/"):',
+      '      raise RuntimeError("Unsafe path blocked: " + info.filename)',
+      '    if name.startswith("__MACOSX/") or name.endswith(".DS_Store"): continue',
+      '    total += info.file_size',
+      '    if total > 250 * 1024 * 1024: raise RuntimeError("Uncompressed ZIP exceeds 250 MB limit")',
+      '    dest = os.path.realpath(os.path.join(outdir, name))',
+      '    if not (dest == outdir or dest.startswith(outdir + os.sep)):',
+      '      raise RuntimeError("Path escapes target: " + info.filename)',
+      '    if info.is_dir(): os.makedirs(dest, exist_ok=True)',
+      '    else:',
+      '      os.makedirs(os.path.dirname(dest), exist_ok=True)',
+      '      with zf.open(info, "r") as src, open(dest, "wb") as dst:',
+      '        dst.write(src.read())',
+    ].join('\n');
+
+    const pyRes = await runCmd('python3', ['-c', pyScript, tmpZip, stageDir], 30000);
+    if (!pyRes.ok) {
+      return { ok: false, error: pyRes.stderr || 'Safe ZIP extraction failed.' };
+    }
+
+    // Unwrap single top-level folder if present
+    const topEntries = fs
+      .readdirSync(stageDir, { withFileTypes: true })
+      .filter(e => e.name !== '__MACOSX' && e.name !== '.DS_Store');
+    const sourceRoot =
+      topEntries.length === 1 && topEntries[0].isDirectory()
+        ? path.join(stageDir, topEntries[0].name)
+        : stageDir;
+
+    copyDirectoryPreserving(sourceRoot, targetDir);
+    return { ok: true };
+  } finally {
+    try {
+      fs.rmSync(tmpZip, { force: true });
+      fs.rmSync(stageDir, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
+async function handleAdminAppsInventory(res) {
+  const [kopiSvc, mailboxSvc, dockerState, italyVpn, kopiGit, mailboxGit] = await Promise.all([
+    readSystemdDetails('kopi.service'),
+    readSystemdDetails('mailbox-scanner.service'),
+    listDockerContainers(),
+    inspectVpnContainer('expressvpn-italy', 'running'),
+    readGitMeta(ADMIN_APP_PATHS.kopi),
+    readGitMeta(ADMIN_APP_PATHS['mailbox-scanner']),
+  ]);
+
+  const containers = dockerState.containers || [];
+  const mailboxContainer = containers.find(c => c.name === 'mailbox-scanner') || null;
+  const italyContainer = containers.find(c => c.name === 'expressvpn-italy') || null;
+  const diagContainer = containers.find(c => c.name === 'expressvpn-diagnostic') || null;
+  const brokerContainers = containers.filter(c => c.name.startsWith('kopi_broker_'));
+
+  const kopiPkg = readPkgMeta(ADMIN_APP_PATHS.kopi);
+  const mailboxPkg = readPkgMeta(ADMIN_APP_PATHS['mailbox-scanner']);
+
+  return sendJson(res, 200, {
+    success: true,
+    checkedAt: new Date().toISOString(),
+    apps: {
+      kopi: {
+        id: 'kopi',
+        name: 'Kopi',
+        description: kopiPkg.description || 'Headless Broker Engine & Connection Web Panel',
+        version: kopiPkg.version || '1.0.0',
+        url: 'https://kopimie.0uth.com',
+        sourcePath: ADMIN_APP_PATHS.kopi,
+        runtime: 'systemd',
+        activeState: kopiSvc.activeState,
+        subState: kopiSvc.subState,
+        mainPid: kopiSvc.mainPid,
+        memoryMb: kopiSvc.memoryMb,
+        startedAt: kopiSvc.startedAt,
+        git: kopiGit,
+        brokers: brokerContainers,
+      },
+      mailboxScanner: {
+        id: 'mailbox-scanner',
+        name: 'Mailbox Scanner',
+        description: mailboxPkg.description || 'Mailbox Keyword Monitor & Telegram Alert System',
+        version: mailboxPkg.version || '2.0.0',
+        url: 'https://s.0uth.com',
+        sourcePath: ADMIN_APP_PATHS['mailbox-scanner'],
+        runtime: 'docker',
+        containerState: mailboxContainer?.state || 'missing',
+        containerStatus: mailboxContainer?.status || 'Not found',
+        image: mailboxContainer?.image || 'mailbox-scanner:1.0',
+        supervisorState: mailboxSvc.activeState,
+        vpnDependency: 'expressvpn-italy',
+        vpnConnected: italyVpn.status === 'connected',
+        vpnLocation: italyVpn.region || '',
+        vpnExitIp: italyVpn.exitIp || '',
+        git: mailboxGit,
+      },
+      expressvpnItaly: {
+        id: 'expressvpn-italy',
+        name: 'ExpressVPN Italy',
+        description: 'Dedicated Italy VPN gateway for Mailbox Scanner (127.0.0.1:5001 -> :5000)',
+        containerState: italyContainer?.state || 'missing',
+        containerStatus: italyContainer?.status || 'Not found',
+        image: italyContainer?.image || 'expressvpn-italy:14.3.1',
+        vpnStatus: italyVpn.status,
+        region: italyVpn.region || '',
+        exitIp: italyVpn.exitIp || '',
+        networkLock: italyVpn.networkLock,
+        dependentContainers: italyVpn.dependentContainers || [],
+      },
+      expressvpnDiagnostic: {
+        id: 'expressvpn-diagnostic',
+        name: 'ExpressVPN Diagnostic',
+        description: 'Diagnostic utility container',
+        containerState: diagContainer?.state || 'missing',
+        containerStatus: diagContainer?.status || 'Not found',
+        image: diagContainer?.image || 'ubuntu:24.04',
+      },
+    },
+    customContainers: containers.filter(c => c.name.startsWith('tenant-')),
+    availableTenantVpns: containers
+      .filter(
+        c =>
+          c.state === 'running' &&
+          c.name.startsWith('expressvpn-') &&
+          c.name !== 'expressvpn-italy' &&
+          c.name !== 'expressvpn-diagnostic' &&
+          c.name !== 'expressvpn-debug'
+      )
+      .map(c => c.name.replace(/^expressvpn-/, '')),
+  });
+}
+
+async function handleAdminAppsAction(res, body) {
+  const appId = typeof body?.appId === 'string' ? body.appId.trim() : '';
+  const action = typeof body?.action === 'string' ? body.action.trim() : '';
+  const targetContainer = typeof body?.containerName === 'string' ? body.containerName.trim() : '';
+  const lines = Math.max(10, Math.min(250, Number(body?.lines) || 100));
+
+  const nodeBinDir = path.dirname(process.execPath);
+  const buildEnv = {
+    PATH: `${nodeBinDir}:${CONSOLE_HOME_DIR}/.wasmer/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+  };
+
+  if (appId === 'kopi') {
+    if (
+      targetContainer &&
+      targetContainer.startsWith('kopi_broker_') &&
+      TARGET_RE.test(targetContainer)
+    ) {
+      if (action === 'logs') {
+        const r = await runCmd('docker', ['logs', '--tail', String(lines), targetContainer], 10000);
+        return sendJson(res, r.ok ? 200 : 400, {
+          success: r.ok,
+          logs: redactAgentSecrets([r.stdout, r.stderr].filter(Boolean).join('\n')),
+          error: r.ok ? undefined : r.stderr,
+        });
+      }
+      if (action === 'start' || action === 'stop' || action === 'restart') {
+        const r = await runCmd('docker', [action, targetContainer], 20000);
+        return sendJson(res, r.ok ? 200 : 400, {
+          success: r.ok,
+          message: r.ok ? `Executed docker ${action} ${targetContainer}.` : undefined,
+          error: r.ok ? undefined : r.stderr,
+        });
+      }
+    }
+    if (action === 'logs') {
+      const r = await runCmd(
+        'journalctl',
+        ['-u', 'kopi.service', '-n', String(lines), '--no-pager', '--output=short-iso'],
+        10000
+      );
+      return sendJson(res, r.ok ? 200 : 500, {
+        success: r.ok,
+        logs: redactAgentSecrets(r.stdout || r.stderr),
+        error: r.ok ? undefined : r.stderr || 'Could not read Kopi logs.',
+      });
+    }
+    if (action === 'restart') {
+      const out = await gracefulRestartKopi();
+      return sendJson(res, out.ok ? 200 : 500, { success: out.ok, ...out });
+    }
+    if (action === 'rebuild') {
+      const dir = ADMIN_APP_PATHS.kopi;
+      const inst = await runCmd('npm', ['install', '--no-audit', '--no-fund'], {
+        cwd: dir,
+        timeoutMs: 180000,
+        env: buildEnv,
+      });
+      if (!inst.ok) {
+        return sendJson(res, 500, {
+          success: false,
+          error: 'npm install failed for Kopi.',
+          output: [inst.stdout, inst.stderr].filter(Boolean).join('\n').slice(-16000),
+        });
+      }
+      const bld = await runCmd('npm', ['run', 'build'], {
+        cwd: dir,
+        timeoutMs: 240000,
+        env: buildEnv,
+      });
+      const buildLog = [inst.stdout, bld.stdout, bld.stderr].filter(Boolean).join('\n').slice(-16000);
+      if (!bld.ok) {
+        return sendJson(res, 500, {
+          success: false,
+          error: 'npm run build failed for Kopi.',
+          output: buildLog,
+        });
+      }
+      const rst = await gracefulRestartKopi();
+      return sendJson(res, rst.ok ? 200 : 500, {
+        success: rst.ok,
+        message: rst.message || 'Kopi rebuilt and restarted.',
+        output: buildLog,
+        error: rst.error,
+      });
+    }
+    if (action === 'rebuild_broker_image') {
+      const dir = ADMIN_APP_PATHS.kopi;
+      const bld = await runCmd(
+        'docker',
+        ['build', '-f', path.join(dir, 'docker', 'Dockerfile'), '-t', 'kopi-broker-terminal:latest', dir],
+        { timeoutMs: 300000, env: { DOCKER_BUILDKIT: '1' } }
+      );
+      const output = [bld.stdout, bld.stderr].filter(Boolean).join('\n').slice(-16000);
+      return sendJson(res, bld.ok ? 200 : 500, {
+        success: bld.ok,
+        message: bld.ok ? 'Rebuilt kopi-broker-terminal:latest.' : undefined,
+        error: bld.ok ? undefined : 'Failed to rebuild kopi-broker-terminal image.',
+        output,
+      });
+    }
+  }
+
+  if (appId === 'mailbox-scanner') {
+    if (action === 'logs') {
+      const r = await runCmd('docker', ['logs', '--tail', String(lines), 'mailbox-scanner'], 10000);
+      return sendJson(res, r.ok ? 200 : 400, {
+        success: r.ok,
+        logs: redactAgentSecrets([r.stdout, r.stderr].filter(Boolean).join('\n')),
+        error: r.ok ? undefined : r.stderr,
+      });
+    }
+    if (action === 'egress_check') {
+      return await handleProjectEgressCheck(res, 'mailbox-scanner');
+    }
+    if (action === 'start' || action === 'restart') {
+      const vpnState = await inspectVpnContainer('expressvpn-italy', 'running');
+      if (vpnState.status !== 'connected') {
+        return sendJson(res, 409, {
+          success: false,
+          error: `Fail-closed guard: Refused to ${action} mailbox-scanner because expressvpn-italy is "${vpnState.status}".`,
+        });
+      }
+      const r = await runCmd('docker', [action, 'mailbox-scanner'], 25000);
+      return sendJson(res, r.ok ? 200 : 400, {
+        success: r.ok,
+        message: r.ok ? `Executed docker ${action} mailbox-scanner.` : undefined,
+        error: r.ok ? undefined : r.stderr,
+      });
+    }
+    if (action === 'stop') {
+      const r = await runCmd('docker', ['stop', '-t', '15', 'mailbox-scanner'], 25000);
+      return sendJson(res, r.ok ? 200 : 400, {
+        success: r.ok,
+        message: r.ok ? 'Stopped mailbox-scanner container (note: mailbox-scanner.service supervisor may auto-restart it).' : undefined,
+        error: r.ok ? undefined : r.stderr,
+      });
+    }
+    if (action === 'rebuild') {
+      const out = await rebuildAndRecreateMailboxScanner();
+      return sendJson(res, out.ok ? 200 : 500, { success: out.ok, ...out });
+    }
+  }
+
+  if (appId === 'expressvpn-italy') {
+    if (action === 'logs') {
+      const r = await runCmd('docker', ['logs', '--tail', String(lines), 'expressvpn-italy'], 10000);
+      return sendJson(res, r.ok ? 200 : 400, {
+        success: r.ok,
+        logs: redactAgentSecrets([r.stdout, r.stderr].filter(Boolean).join('\n')),
+        error: r.ok ? undefined : r.stderr,
+      });
+    }
+    if (action === 'egress_check') {
+      return await handleProjectEgressCheck(res, 'expressvpn-italy');
+    }
+    if (action === 'reconnect') {
+      const requested = typeof body?.region === 'string' && body.region.trim() ? body.region.trim() : 'italy-naples';
+      const check = await validateLiveVpnRegion(requested);
+      if (!check.ok || !check.region) {
+        return sendJson(res, 400, { success: false, error: check.error || 'Invalid ExpressVPN region.' });
+      }
+      const region = check.region;
+      await runCmd('docker', ['exec', 'expressvpn-italy', '/opt/expressvpn/bin/expressvpnctl', 'disconnect'], 15000);
+      const r = await runCmd(
+        'docker',
+        ['exec', 'expressvpn-italy', '/opt/expressvpn/bin/expressvpnctl', 'connect', region],
+        30000
+      );
+      const live = await inspectVpnContainer('expressvpn-italy', 'running');
+      return sendJson(res, r.ok ? 200 : 500, {
+        success: r.ok,
+        message: r.ok ? `Connected expressvpn-italy to ${live.region || region} (IP: ${live.exitIp || 'checking'}).` : undefined,
+        error: r.ok ? undefined : r.stderr || r.stdout || 'Reconnect failed.',
+        vpn: live,
+      });
+    }
+    if (action === 'restart') {
+      const r = await runCmd('docker', ['restart', 'expressvpn-italy'], 30000);
+      return sendJson(res, r.ok ? 200 : 400, {
+        success: r.ok,
+        message: r.ok ? 'Restarted expressvpn-italy container.' : undefined,
+        error: r.ok ? undefined : r.stderr,
+      });
+    }
+  }
+
+  if (appId === 'expressvpn-diagnostic') {
+    if (action === 'logs') {
+      const r = await runCmd('docker', ['logs', '--tail', String(lines), 'expressvpn-diagnostic'], 10000);
+      return sendJson(res, r.ok ? 200 : 400, {
+        success: r.ok,
+        logs: redactAgentSecrets([r.stdout, r.stderr].filter(Boolean).join('\n')),
+        error: r.ok ? undefined : r.stderr,
+      });
+    }
+    if (action === 'egress_check') {
+      return await handleProjectEgressCheck(res, 'expressvpn-diagnostic');
+    }
+    if (action === 'start' || action === 'stop' || action === 'restart') {
+      const r = await runCmd('docker', [action, 'expressvpn-diagnostic'], 20000);
+      return sendJson(res, r.ok ? 200 : 400, {
+        success: r.ok,
+        message: r.ok ? `Executed docker ${action} expressvpn-diagnostic.` : undefined,
+        error: r.ok ? undefined : r.stderr,
+      });
+    }
+  }
+
+  if (appId === 'custom') {
+    if (
+      !targetContainer ||
+      !targetContainer.startsWith('tenant-') ||
+      !TARGET_RE.test(targetContainer) ||
+      isProtectedWorkload(targetContainer)
+    ) {
+      return sendJson(res, 400, { success: false, error: 'Invalid custom app container name.' });
+    }
+    if (action === 'logs') {
+      const r = await runCmd('docker', ['logs', '--tail', String(lines), targetContainer], 10000);
+      return sendJson(res, r.ok ? 200 : 400, {
+        success: r.ok,
+        logs: redactAgentSecrets([r.stdout, r.stderr].filter(Boolean).join('\n')),
+        error: r.ok ? undefined : r.stderr,
+      });
+    }
+    if (action === 'egress_check') {
+      return await handleProjectEgressCheck(res, targetContainer);
+    }
+    if (action === 'start' || action === 'stop' || action === 'restart') {
+      const r = await runCmd('docker', [action, targetContainer], 20000);
+      return sendJson(res, r.ok ? 200 : 400, {
+        success: r.ok,
+        message: r.ok ? `Executed docker ${action} ${targetContainer}.` : undefined,
+        error: r.ok ? undefined : r.stderr,
+      });
+    }
+    if (action === 'delete') {
+      const slug = targetContainer.replace(/^tenant-/, '');
+      if (!SLUG_RE.test(slug)) {
+        return sendJson(res, 400, { success: false, error: 'Invalid app slug.' });
+      }
+      await runCmd('docker', ['rm', '-f', targetContainer], 20000);
+      await runCmd('docker', ['rmi', '-f', `tenant-img-${slug}:latest`], 20000);
+      const tenantDir = path.resolve(TENANT_BASE_DIR, slug);
+      if (tenantDir.startsWith(path.resolve(TENANT_BASE_DIR) + path.sep)) {
+        try {
+          fs.rmSync(tenantDir, { recursive: true, force: true });
+        } catch {}
+      }
+      try {
+        const routes = loadTenantRoutes();
+        let changed = false;
+        for (const [host, entry] of Object.entries(routes)) {
+          if (entry?.slug === slug) {
+            delete routes[host];
+            changed = true;
+          }
+        }
+        if (changed) {
+          fs.writeFileSync(ROUTES_FILE, JSON.stringify(routes, null, 2) + '\n', { mode: 0o640 });
+        }
+      } catch {}
+      return sendJson(res, 200, {
+        success: true,
+        message: `Removed container ${targetContainer}, image, files, and route.`,
+      });
+    }
+  }
+
+  return sendJson(res, 400, { success: false, error: `Unsupported action "${action}" for app "${appId}".` });
+}
+
+async function handleAdminAppsUpdate(res, body) {
+  const appId = typeof body?.appId === 'string' ? body.appId.trim() : '';
+  const zipBase64 = typeof body?.zipBase64 === 'string' ? body.zipBase64.trim() : '';
+  const gitPull = Boolean(body?.gitPull);
+
+  if (appId !== 'kopi' && appId !== 'mailbox-scanner') {
+    return sendJson(res, 400, { success: false, error: 'Updates are supported for kopi and mailbox-scanner.' });
+  }
+
+  const targetDir = ADMIN_APP_PATHS[appId];
+  let prepLog = '';
+
+  if (zipBase64) {
+    const ext = await extractAdminZipUpdate(appId, zipBase64);
+    if (!ext.ok) {
+      return sendJson(res, 400, { success: false, error: ext.error || 'Could not extract update ZIP.' });
+    }
+    prepLog = `Extracted ZIP into ${targetDir} (preserved .env*, data/, logs/, backups/).\n`;
+  } else if (gitPull) {
+    const pull = await runCmd('git', ['-C', targetDir, 'pull', '--ff-only'], 45000);
+    if (!pull.ok) {
+      return sendJson(res, 400, {
+        success: false,
+        error: pull.stderr || 'git pull failed (ensure git remote origin is configured and working tree is clean).',
+      });
+    }
+    prepLog = `git pull:\n${pull.stdout}\n`;
+  } else {
+    return sendJson(res, 400, { success: false, error: 'Provide either zipBase64 or gitPull: true.' });
+  }
+
+  if (appId === 'kopi') {
+    const nodeBinDir = path.dirname(process.execPath);
+    const buildEnv = {
+      PATH: `${nodeBinDir}:${CONSOLE_HOME_DIR}/.wasmer/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+    };
+    const inst = await runCmd('npm', ['install', '--no-audit', '--no-fund'], {
+      cwd: targetDir,
+      timeoutMs: 180000,
+      env: buildEnv,
+    });
+    if (!inst.ok) {
+      return sendJson(res, 500, {
+        success: false,
+        error: 'Update files applied, but npm install failed for Kopi.',
+        output: `${prepLog}${inst.stdout}\n${inst.stderr}`.slice(-16000),
+      });
+    }
+    const bld = await runCmd('npm', ['run', 'build'], {
+      cwd: targetDir,
+      timeoutMs: 240000,
+      env: buildEnv,
+    });
+    const combined = `${prepLog}${inst.stdout}\n${bld.stdout}\n${bld.stderr}`.slice(-16000);
+    if (!bld.ok) {
+      return sendJson(res, 500, {
+        success: false,
+        error: 'Update files applied, but npm run build failed for Kopi.',
+        output: combined,
+      });
+    }
+    const rst = await gracefulRestartKopi();
+    return sendJson(res, rst.ok ? 200 : 500, {
+      success: rst.ok,
+      message: rst.message || 'Kopi updated, built, and restarted.',
+      output: combined,
+      error: rst.error,
+    });
+  }
+
+  const mb = await rebuildAndRecreateMailboxScanner();
+  return sendJson(res, mb.ok ? 200 : 500, {
+    success: mb.ok,
+    message: mb.message,
+    error: mb.error,
+    output: `${prepLog}${mb.output || ''}`.slice(-16000),
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const parsedUrl = new URL(req.url || '/', `http://${BIND_HOST}:${PORT}`);
+    const pathWithQuery = parsedUrl.pathname + parsedUrl.search;
+    const bodyLimit =
+      parsedUrl.pathname === '/api/deploy/zip' || parsedUrl.pathname === '/api/admin-apps/update'
+        ? MAX_DEPLOY_BODY_BYTES
+        : MAX_BODY_BYTES;
+    const rawBody = req.method === 'POST' || req.method === 'PUT' ? await readRequestBody(req, bodyLimit) : '';
+
+    const authErr = verifyRequestAuth(req, pathWithQuery, rawBody);
+    if (authErr) {
+      return sendJson(res, 401, { success: false, error: authErr });
+    }
+
+    let jsonBody = {};
+    if (rawBody) {
+      try {
+        jsonBody = JSON.parse(rawBody);
+      } catch {
+        return sendJson(res, 400, { success: false, error: 'Invalid JSON request body.' });
+      }
+    }
+
+    const pathname = parsedUrl.pathname;
+    const method = (req.method || 'GET').toUpperCase();
+
+    if (method === 'GET' && pathname === '/api/health') {
+      return await handleHealth(res);
+    }
+    if (method === 'GET' && pathname === '/api/inventory') {
+      return await handleInventory(res);
+    }
+    if (method === 'GET' && pathname === '/api/vpn/profiles') {
+      return await handleListVpnProfiles(res);
+    }
+    if (method === 'GET' && pathname === '/api/vpn/regions') {
+      return await handleVpnRegions(res, parsedUrl.searchParams.get('refresh') === '1');
+    }
+    if (method === 'POST' && pathname === '/api/vpn/profiles') {
+      return await handleVpnCreate(res, jsonBody);
+    }
+    if (method === 'POST' && pathname === '/api/domains/probe') {
+      return await handleDomainProbe(res, jsonBody);
+    }
+    if (method === 'POST' && pathname === '/api/deploy/zip') {
+      return await handleDeployZip(res, jsonBody);
+    }
+    if (method === 'POST' && pathname === '/api/tunnels/connect') {
+      return await handleTunnelConnect(res, jsonBody);
+    }
+    if (method === 'POST' && pathname === '/api/console/exec') {
+      return await handleConsoleExec(res, jsonBody);
+    }
+    if (method === 'GET' && pathname === '/api/admin-apps') {
+      return await handleAdminAppsInventory(res);
+    }
+    if (method === 'POST' && pathname === '/api/admin-apps/action') {
+      return await handleAdminAppsAction(res, jsonBody);
+    }
+    if (method === 'POST' && pathname === '/api/admin-apps/update') {
+      return await handleAdminAppsUpdate(res, jsonBody);
+    }
+
+    const vpnActionMatch = pathname.match(/^\/api\/vpn\/profiles\/([^/]+)\/(login|connect|logout)$/);
+    if (method === 'POST' && vpnActionMatch) {
+      const [, rawProfile, action] = vpnActionMatch;
+      const profile = decodeURIComponent(rawProfile);
+      if (action === 'login') return await handleVpnLogin(res, profile, jsonBody);
+      if (action === 'connect') return await handleVpnConnect(res, profile, jsonBody);
+      if (action === 'logout') return await handleVpnLogout(res, profile);
+    }
+
+    const vpnDeleteMatch = pathname.match(/^\/api\/vpn\/profiles\/([^/]+)$/);
+    if (method === 'DELETE' && vpnDeleteMatch) {
+      return await handleVpnDelete(res, decodeURIComponent(vpnDeleteMatch[1]));
+    }
+
+    const projectActionMatch = pathname.match(/^\/api\/projects\/([^/]+)\/(start|stop|restart)$/);
+    if (method === 'POST' && projectActionMatch) {
+      const [, rawTarget, action] = projectActionMatch;
+      return await handleProjectAction(res, decodeURIComponent(rawTarget), action, jsonBody);
+    }
+
+    const projectLogsMatch = pathname.match(/^\/api\/projects\/([^/]+)\/logs$/);
+    if (method === 'GET' && projectLogsMatch) {
+      const target = decodeURIComponent(projectLogsMatch[1]);
+      const runtimeType = parsedUrl.searchParams.get('runtimeType') || 'docker';
+      const lines = parsedUrl.searchParams.get('lines') || '80';
+      return await handleProjectLogs(res, target, runtimeType, lines);
+    }
+
+    const projectEgressMatch = pathname.match(/^\/api\/projects\/([^/]+)\/egress-check$/);
+    if (method === 'GET' && projectEgressMatch) {
+      return await handleProjectEgressCheck(res, decodeURIComponent(projectEgressMatch[1]));
+    }
+
+    return sendJson(res, 404, { success: false, error: 'Unknown agent endpoint.' });
+  } catch (err) {
+    console.error('[host-agent] Error:', err?.message || err);
+    return sendJson(res, 500, { success: false, error: 'Internal host agent error.' });
+  }
+});
+
+server.listen(PORT, BIND_HOST, () => {
+  console.log(`[host-agent] Listening on http://${BIND_HOST}:${PORT} (loopback only)`);
+});
+
+// Zero-sudo loopback HTTP reverse proxy for hosted tenant sites (Cloudflare Tunnel -> 127.0.0.1:4191)
+const tenantRouter = http.createServer((req, res) => {
+  const rawHost = String(req.headers.host || '').split(':')[0].trim().toLowerCase();
+
+  // Built-in domain-pool health verification endpoint (proves wildcard/apex reaches this host)
+  if ((req.url || '').split('?')[0] === '/__ish_domain_health') {
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'X-Host-Router': 'ish-tenant-router',
+      'Cache-Control': 'no-store',
+    });
+    res.end(JSON.stringify({ ok: true, router: 'ish-tenant-router', host: rawHost }));
+    return;
+  }
+
+  const routes = loadTenantRoutes();
+  const target = routes[rawHost];
+
+  if (!target || !target.port) {
+    res.writeHead(404, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'X-Host-Router': 'ish-tenant-router',
+    });
+    res.end(`No hosted deployment bound to "${rawHost || 'unknown'}".`);
+    return;
+  }
+
+  const proxyReq = http.request(
+    {
+      hostname: target.host || '127.0.0.1',
+      port: Number(target.port),
+      path: req.url || '/',
+      method: req.method,
+      headers: {
+        ...req.headers,
+        'x-forwarded-host': req.headers.host || rawHost,
+        'x-forwarded-proto': req.headers['x-forwarded-proto'] || 'https',
+      },
+      timeout: 30000,
+    },
+    proxyRes => {
+      res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+      proxyRes.pipe(res);
+    }
+  );
+
+  proxyReq.on('error', () => {
+    if (!res.headersSent) {
+      res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Hosted application container is starting or unavailable.');
+    }
+  });
+
+  req.pipe(proxyReq);
+});
+
+tenantRouter.listen(ROUTER_PORT, BIND_HOST, () => {
+  console.log(`[host-router] Tenant HTTP router listening on http://${BIND_HOST}:${ROUTER_PORT} (loopback only)`);
+});

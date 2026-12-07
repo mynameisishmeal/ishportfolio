@@ -6,14 +6,14 @@ import {
 } from '@/lib/store';
 import { isAdminAuthenticated } from '@/lib/auth';
 import { getAuthenticatedHostUser } from '@/lib/host-auth';
-import { verifyPaystackTransaction } from '@/lib/paystack';
+import { validateVerifiedPaystackTx, verifyPaystackTransaction } from '@/lib/paystack';
 import { checkPersistentRateLimit, getClientIp, rateLimitHeaders } from '@/lib/rate-limit';
 import { notifyOrderToTelegram } from '@/lib/telegram';
 import { safeErrorMessage } from '@/lib/security';
 
 export const dynamic = 'force-dynamic';
 
-const REF_PATTERN = /^[a-zA-Z0-9_-]{6,100}$/;
+const REF_PATTERN = /^PSK-[A-Z0-9_-]{6,80}$/;
 
 export async function GET(request: Request) {
   try {
@@ -54,7 +54,11 @@ export async function GET(request: Request) {
     }
 
     const existing = await getOrderByPaymentReference(reference);
-    if (!existing || (!isAdmin && (!existing.userId || existing.userId !== user?.id))) {
+    if (
+      !existing ||
+      existing.paymentMethod !== 'Paystack' ||
+      (!isAdmin && (!existing.userId || existing.userId !== user?.id))
+    ) {
       return NextResponse.json(
         { success: false, error: 'Order not found for this payment reference.' },
         { status: 404, headers: rlHeaders }
@@ -94,26 +98,34 @@ export async function GET(request: Request) {
 
     const tx = verification.data;
     const expectedMinor = Math.round(existing.total * 100);
-    const currencyMatches =
-      tx.currency.toUpperCase() === (existing.currencyCode || 'NGN').toUpperCase();
+    const check = validateVerifiedPaystackTx(tx, {
+      kind: 'shop_order',
+      recordId: existing.id,
+      userId: existing.userId,
+      reference: existing.paymentReference || reference,
+      expectedMinor,
+      currencyCode: existing.currencyCode || 'NGN',
+      secretKey: cfg.secretKey,
+    });
 
-    if (
-      tx.status !== 'success' ||
-      tx.reference !== existing.paymentReference ||
-      tx.amount < expectedMinor ||
-      !currencyMatches
-    ) {
+    if (!check.valid) {
       return NextResponse.json(
         {
           success: false,
           verified: false,
-          error: `Payment was not completed (${tx.status || 'unverified'}).`,
+          error: check.reason || 'Payment verification failed.',
         },
         { status: 400, headers: rlHeaders }
       );
     }
 
-    const result = await markOrderPaidByReference(reference);
+    const result = await markOrderPaidByReference(reference, tx.id);
+    if (result.error) {
+      return NextResponse.json(
+        { success: false, verified: false, error: result.error },
+        { status: 409, headers: rlHeaders }
+      );
+    }
     const finalOrder = result.order ?? existing;
 
     if (result.newlyPaid) {

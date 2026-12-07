@@ -62,11 +62,101 @@ export async function initializePaystackTransaction(options: {
 }
 
 export interface VerifiedPaystackTx {
+  id: string;
   status: string;
+  domain: string;
   reference: string;
   amount: number;
   currency: string;
+  channel?: string;
+  gatewayResponse?: string;
+  customerEmail?: string;
+  metadata?: Record<string, unknown> | null;
   paidAt?: string;
+}
+
+export interface ExpectedPaystackTx {
+  kind: 'shop_order' | 'zip_hosting';
+  recordId: string;
+  userId?: string;
+  reference: string;
+  expectedMinor: number;
+  currencyCode: string;
+  secretKey: string;
+}
+
+export function validateVerifiedPaystackTx(
+  tx: VerifiedPaystackTx,
+  expected: ExpectedPaystackTx
+): { valid: boolean; reason?: string } {
+  if (tx.status !== 'success') {
+    return { valid: false, reason: `Payment was not completed (${tx.status || 'unverified'}).` };
+  }
+
+  if (!tx.id) {
+    return { valid: false, reason: 'Missing Paystack transaction ID.' };
+  }
+
+  if (tx.reference !== expected.reference) {
+    return { valid: false, reason: 'Paystack reference mismatch.' };
+  }
+
+  if (!Number.isInteger(expected.expectedMinor) || expected.expectedMinor < 100) {
+    return { valid: false, reason: 'Invalid expected payment amount.' };
+  }
+
+  if (!Number.isInteger(tx.amount) || tx.amount < expected.expectedMinor) {
+    return { valid: false, reason: 'Paid amount is less than the required order total.' };
+  }
+
+  const expectedCurrency = (expected.currencyCode || 'NGN').trim().toUpperCase();
+  if (tx.currency.trim().toUpperCase() !== expectedCurrency) {
+    return { valid: false, reason: 'Payment currency mismatch.' };
+  }
+
+  // Strictly block test-mode Paystack transactions from paying live-mode orders (and vice versa)
+  const cleanSecret = expected.secretKey.trim();
+  const expectedDomain = cleanSecret.startsWith('sk_live_')
+    ? 'live'
+    : cleanSecret.startsWith('sk_test_')
+      ? 'test'
+      : '';
+  if (expectedDomain && tx.domain.trim().toLowerCase() !== expectedDomain) {
+    return {
+      valid: false,
+      reason: `Paystack mode mismatch (expected ${expectedDomain} transaction).`,
+    };
+  }
+
+  // Bind Paystack transaction metadata strictly to this exact record & user (blocks cross-order replay)
+  const meta = tx.metadata;
+  if (!meta || typeof meta !== 'object') {
+    return { valid: false, reason: 'Transaction metadata is missing or invalid.' };
+  }
+
+  if (expected.kind === 'shop_order') {
+    if (String(meta.kind || '') !== 'shop_order') {
+      return { valid: false, reason: 'Transaction does not belong to a shop order.' };
+    }
+    if (String(meta.orderId || '') !== expected.recordId) {
+      return { valid: false, reason: 'Transaction does not match this order.' };
+    }
+    if (expected.userId && String(meta.userId || '') !== expected.userId) {
+      return { valid: false, reason: 'Transaction does not belong to this account.' };
+    }
+  } else {
+    if (String(meta.kind || '') !== 'zip_hosting') {
+      return { valid: false, reason: 'Transaction does not belong to a hosting payment.' };
+    }
+    if (String(meta.hostingRequestId || '') !== expected.recordId) {
+      return { valid: false, reason: 'Transaction does not match this hosting request.' };
+    }
+    if (expected.userId && String(meta.userId || '') !== expected.userId) {
+      return { valid: false, reason: 'Transaction does not belong to this account.' };
+    }
+  }
+
+  return { valid: true };
 }
 
 export async function verifyPaystackTransaction(options: {
@@ -95,11 +185,17 @@ export async function verifyPaystackTransaction(options: {
       status?: boolean;
       message?: string;
       data?: {
+        id?: number | string;
         status?: string;
+        domain?: string;
         reference?: string;
         amount?: number;
         currency?: string;
+        channel?: string;
+        gateway_response?: string;
         paid_at?: string;
+        customer?: { email?: string };
+        metadata?: unknown;
       };
     } | null;
 
@@ -110,13 +206,35 @@ export async function verifyPaystackTransaction(options: {
       };
     }
 
+    let parsedMeta: Record<string, unknown> | null = null;
+    if (json.data.metadata && typeof json.data.metadata === 'object') {
+      parsedMeta = json.data.metadata as Record<string, unknown>;
+    } else if (typeof json.data.metadata === 'string' && json.data.metadata.trim()) {
+      try {
+        const parsed = JSON.parse(json.data.metadata);
+        if (parsed && typeof parsed === 'object') {
+          parsedMeta = parsed as Record<string, unknown>;
+        }
+      } catch {
+        parsedMeta = null;
+      }
+    }
+
     return {
       ok: true,
       data: {
+        id: json.data.id !== undefined && json.data.id !== null ? String(json.data.id) : '',
         status: String(json.data.status || ''),
+        domain: String(json.data.domain || ''),
         reference: String(json.data.reference || ''),
         amount: Number(json.data.amount || 0),
         currency: String(json.data.currency || ''),
+        channel: typeof json.data.channel === 'string' ? json.data.channel : undefined,
+        gatewayResponse:
+          typeof json.data.gateway_response === 'string' ? json.data.gateway_response : undefined,
+        customerEmail:
+          typeof json.data.customer?.email === 'string' ? json.data.customer.email : undefined,
+        metadata: parsedMeta,
         paidAt: json.data.paid_at,
       },
     };
@@ -136,7 +254,7 @@ export function verifyPaystackWebhookSignature(
     .createHmac('sha512', secretKey.trim())
     .update(rawBody)
     .digest('hex');
-  const a = Buffer.from(signature.trim(), 'utf-8');
+  const a = Buffer.from(signature.trim().toLowerCase(), 'utf-8');
   const b = Buffer.from(expected, 'utf-8');
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }

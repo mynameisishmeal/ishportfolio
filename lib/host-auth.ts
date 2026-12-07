@@ -20,7 +20,7 @@ export function generateUniqueAccessKey(): string {
   return `ISH-${groups.join('-')}`;
 }
 
-export function normalizeAccessKey(raw: string): string {
+function normalizeAccessKey(raw: string): string {
   const alnum = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
   // Accept raw key with or without dashes; strip leading ISH prefix if rebuilding canonical form
   if (alnum.startsWith('ISH') && alnum.length === 19) {

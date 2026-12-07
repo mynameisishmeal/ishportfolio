@@ -15,6 +15,25 @@ export default function PaystackReturnHandler() {
     const url = new URL(window.location.href);
     const hostRef = url.searchParams.get('host_ref');
     const shopRef = url.searchParams.get('paystack_ref') || url.searchParams.get('reference');
+    const googleAuth = url.searchParams.get('google_auth');
+    const authError = url.searchParams.get('auth_error');
+
+    // Handle Google OAuth return on public pages (AdminClient handles /admin errors inline)
+    if (!url.pathname.startsWith('/admin') && (googleAuth === 'ok' || authError)) {
+      url.searchParams.delete('google_auth');
+      url.searchParams.delete('auth_error');
+      window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+
+      if (googleAuth === 'ok') {
+        setVerifyError('');
+        setVerifyOk('Signed in with Google.');
+        void refreshAccount();
+      } else if (authError) {
+        setVerifyOk('');
+        setVerifyError(authError);
+      }
+      return;
+    }
 
     // Handle Hosting Paystack return (?host_ref=HPSK-...) even when #host is not mounted yet
     if (hostRef && hostRef.startsWith('HPSK-')) {

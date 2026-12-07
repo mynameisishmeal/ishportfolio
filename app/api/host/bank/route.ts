@@ -1,13 +1,16 @@
 import { NextResponse } from 'next/server';
 import { getAuthenticatedHostUser } from '@/lib/host-auth';
 import { generateNarrationCode, isSafeHttpUrl } from '@/lib/format';
+import { isValidHostname } from '@/lib/host-agent';
+import type { HostEgressMode, HostRuntimeType, HostStackType } from '@/lib/types';
 import {
+  countPendingHostingByUser,
   createHostingRequest,
   getBankTransferConfig,
   getHostingRequestByPaymentReference,
 } from '@/lib/store';
 import {
-  checkRateLimit,
+  checkPersistentRateLimit,
   detectBotPayload,
   getClientIp,
   rateLimitHeaders,
@@ -15,7 +18,7 @@ import {
 import { notifyHostBankTransferToTelegram } from '@/lib/telegram';
 import { safeErrorMessage, verifySameOrigin } from '@/lib/security';
 
-const NARRATION_PATTERN = /^[A-Z0-9-]{6,32}$/;
+const NARRATION_PATTERN = /^HBT-[A-Z0-9]{6,10}$/;
 
 export async function POST(request: Request) {
   try {
@@ -33,7 +36,7 @@ export async function POST(request: Request) {
     }
 
     const ip = getClientIp(request);
-    const rate = checkRateLimit({
+    const rate = await checkPersistentRateLimit({
       namespace: 'host-bank-submit',
       key: `${ip}:${user.id}`,
       maxRequests: 8,
@@ -66,6 +69,22 @@ export async function POST(request: Request) {
       typeof body?.redirectTargetUrl === 'string'
         ? body.redirectTargetUrl.trim().slice(0, 300)
         : '';
+    const runtimeType: HostRuntimeType = body?.runtimeType === 'systemd' ? 'systemd' : 'docker';
+    const allowedStacks: HostStackType[] = ['nodejs', 'nextjs', 'php', 'docker', 'python', 'static'];
+    const rawStack = typeof body?.stackType === 'string' ? body.stackType.trim().toLowerCase() : '';
+    const stackType: HostStackType = allowedStacks.includes(rawStack as HostStackType)
+      ? (rawStack as HostStackType)
+      : 'nodejs';
+    const egressMode: HostEgressMode =
+      body?.egressMode === 'vpn' && runtimeType === 'docker' ? 'vpn' : 'direct';
+    const vpnCountry =
+      egressMode === 'vpn' && typeof body?.vpnCountry === 'string'
+        ? body.vpnCountry.trim().slice(0, 60)
+        : '';
+    const customDomain =
+      typeof body?.customDomain === 'string'
+        ? body.customDomain.trim().toLowerCase().slice(0, 160)
+        : '';
     const rawNarration =
       typeof body?.narrationCode === 'string'
         ? body.narrationCode.trim().toUpperCase()
@@ -74,6 +93,13 @@ export async function POST(request: Request) {
       typeof body?.transferProof === 'string'
         ? body.transferProof.trim().slice(0, 200)
         : '';
+
+    if (customDomain && !isValidHostname(customDomain)) {
+      return NextResponse.json(
+        { success: false, error: 'Custom domain must be a valid hostname (e.g. app.example.com).' },
+        { status: 400, headers: rlHeaders }
+      );
+    }
 
     if (includeRedirect && redirectTargetUrl && !isSafeHttpUrl(redirectTargetUrl)) {
       return NextResponse.json(
@@ -91,6 +117,18 @@ export async function POST(request: Request) {
             'Direct Bank Transfer is not configured yet. Please enable Bank Transfer in Admin -> Profile & Settings.',
         },
         { status: 400, headers: rlHeaders }
+      );
+    }
+
+    const pendingBankHosting = await countPendingHostingByUser(user.id, 'Bank Transfer');
+    if (pendingBankHosting >= 3) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            'You already have 3 unpaid Bank Transfer hosting requests awaiting admin verification. Please wait for confirmation before submitting another.',
+        },
+        { status: 429, headers: rlHeaders }
       );
     }
 
@@ -116,16 +154,74 @@ export async function POST(request: Request) {
       }
     }
 
-    const hostRequest = await createHostingRequest({
-      user,
-      projectName,
-      notes,
-      includeRedirect,
-      redirectTargetUrl,
-      paymentMethod: 'Bank Transfer',
-      ...(transferProof ? { transferProof } : {}),
-      paymentReference,
-    });
+    let hostRequest;
+    try {
+      hostRequest = await createHostingRequest({
+        user,
+        projectName,
+        notes,
+        includeRedirect,
+        redirectTargetUrl,
+        engine: body?.engine === 'onshore' ? 'onshore' : 'offshore',
+        runtimeType,
+        stackType,
+        egressMode,
+        ...(vpnCountry ? { vpnCountry } : {}),
+        domainMode:
+          body?.domainMode === 'pool_domain' || body?.domainMode === 'custom_domain'
+            ? body.domainMode
+            : 'platform_subdomain',
+        ...(typeof body?.poolDomainId === 'string' && body.poolDomainId.trim()
+          ? { poolDomainId: body.poolDomainId.trim() }
+          : {}),
+        ...(customDomain ? { customDomain } : {}),
+        ...(body?.customDomainMethod === 'cloudflare_connect' ||
+        body?.customDomainMethod === 'dns_records' ||
+        body?.customDomainMethod === 'nameservers'
+          ? { customDomainMethod: body.customDomainMethod }
+          : {}),
+        ...(typeof body?.customDomainCfAccountId === 'string' &&
+        body.customDomainCfAccountId.trim()
+          ? { customDomainCfAccountId: body.customDomainCfAccountId.trim() }
+          : {}),
+        ...(typeof body?.customDomainCfZoneId === 'string' && body.customDomainCfZoneId.trim()
+          ? { customDomainCfZoneId: body.customDomainCfZoneId.trim() }
+          : {}),
+        ...(body?.customDomainVerified !== undefined
+          ? { customDomainVerified: Boolean(body.customDomainVerified) }
+          : {}),
+        ...(Array.isArray(body?.customDomainNameservers)
+          ? {
+              customDomainNameservers: body.customDomainNameservers.filter(
+                (n): n is string => typeof n === 'string'
+              ),
+            }
+          : {}),
+        ...(typeof body?.customDomainVerifyToken === 'string' &&
+        body.customDomainVerifyToken.trim()
+          ? { customDomainVerifyToken: body.customDomainVerifyToken.trim() }
+          : {}),
+        ...(body?.htaccessReport && typeof body.htaccessReport === 'object'
+          ? { htaccessReport: body.htaccessReport as import('@/lib/types').HostHtaccessReport }
+          : {}),
+        paymentMethod: 'Bank Transfer',
+        ...(transferProof ? { transferProof } : {}),
+        paymentReference,
+      });
+    } catch (insertErr: unknown) {
+      const mongoErr = insertErr as { code?: number } | null;
+      if (mongoErr?.code === 11000) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              'This narration code was already used for another deployment. Click "New Code" to generate a fresh code.',
+          },
+          { status: 409, headers: rlHeaders }
+        );
+      }
+      throw insertErr;
+    }
 
     await notifyHostBankTransferToTelegram(hostRequest);
 

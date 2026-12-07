@@ -1,0 +1,20 @@
+[Unit]
+Description=Ubuntu Multi-Project Host Management Agent (Loopback Only)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ab
+Group=ab
+WorkingDirectory=/home/ab/ubuntu-host-agent
+EnvironmentFile=/etc/ish-host-agent/agent.env
+# Update ExecStart if Node.js is installed under NVM (e.g. /home/ab/.nvm/versions/node/v26.13.1/bin/node)
+ExecStart=/usr/bin/env node /home/ab/ubuntu-host-agent/server.mjs
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

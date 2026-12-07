@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getProfile, updateProfile } from '@/lib/store';
 import { isAdminAuthenticated } from '@/lib/auth';
-import { isSafeHttpUrl, normalizeFontScale } from '@/lib/format';
+import { isSafeHttpUrl, normalizeContainerMode, normalizeFontScale } from '@/lib/format';
 import { safeErrorMessage, verifySameOrigin } from '@/lib/security';
 
 export const dynamic = 'force-dynamic';
@@ -62,6 +62,9 @@ export async function PUT(request: Request) {
       ...(typeof body.currencyCode === 'string' && { currencyCode: body.currencyCode.trim().toUpperCase() || 'USD' }),
       ...(typeof body.currencySymbol === 'string' && { currencySymbol: body.currencySymbol.trim() || '$' }),
       ...(typeof body.fontScale === 'string' && { fontScale: normalizeFontScale(body.fontScale) }),
+      ...(typeof body.containerMode === 'string' && {
+        containerMode: normalizeContainerMode(body.containerMode),
+      }),
       ...(Array.isArray(body.skills) && {
         skills: body.skills.map((s: unknown) => String(s).trim()).filter(Boolean),
       }),

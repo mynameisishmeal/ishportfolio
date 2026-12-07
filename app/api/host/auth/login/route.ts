@@ -7,7 +7,7 @@ import {
   signHostSessionCookie,
 } from '@/lib/host-auth';
 import { checkPersistentRateLimit, getClientIp, rateLimitHeaders } from '@/lib/rate-limit';
-import { safeErrorMessage, verifySameOrigin } from '@/lib/security';
+import { isSecureRequest, safeErrorMessage, verifySameOrigin } from '@/lib/security';
 
 export async function POST(request: Request) {
   try {
@@ -56,9 +56,7 @@ export async function POST(request: Request) {
     const session = await createHostSession(user.id);
     const token = await signHostSessionCookie(session.id);
 
-    const isHttps =
-      request.url.startsWith('https://') ||
-      request.headers.get('x-forwarded-proto') === 'https';
+    const isHttps = isSecureRequest(request);
 
     const res = NextResponse.json({ success: true, user }, { headers: rlHeaders });
     res.cookies.set(HOST_COOKIE_NAME, token, {

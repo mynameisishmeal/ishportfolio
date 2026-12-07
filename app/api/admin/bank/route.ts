@@ -1,17 +1,26 @@
 import { NextResponse } from 'next/server';
 import { isAdminAuthenticated } from '@/lib/auth';
-import { getBankTransferConfig, updateBankTransferConfig } from '@/lib/store';
+import { getStoredBankTransferConfig, updateBankTransferConfig } from '@/lib/store';
+import { resolveBankTransferConfigWithEnv } from '@/lib/data';
 import { safeErrorMessage, verifySameOrigin } from '@/lib/security';
 
 export const dynamic = 'force-dynamic';
 
-function toBankResponse(cfg: Awaited<ReturnType<typeof getBankTransferConfig>>) {
+function toBankResponse(stored: Awaited<ReturnType<typeof getStoredBankTransferConfig>>) {
+  const resolved = resolveBankTransferConfigWithEnv(stored);
   return {
-    enabled: Boolean(cfg.enabled),
-    bankName: cfg.bankName || '',
-    accountName: cfg.accountName || '',
-    accountNumber: cfg.accountNumber || '',
-    instructions: cfg.instructions || '',
+    enabled: Boolean(stored.enabled),
+    bankName: stored.bankName || '',
+    accountName: stored.accountName || '',
+    accountNumber: stored.accountNumber || '',
+    instructions: stored.instructions || '',
+    fromEnv: resolved.fromEnv,
+    activeEnabled: Boolean(
+      resolved.config.enabled &&
+        resolved.config.bankName &&
+        resolved.config.accountName &&
+        resolved.config.accountNumber
+    ),
   };
 }
 
@@ -20,8 +29,8 @@ export async function GET() {
     if (!(await isAdminAuthenticated())) {
       return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
     }
-    const cfg = await getBankTransferConfig();
-    return NextResponse.json({ success: true, bank: toBankResponse(cfg) });
+    const stored = await getStoredBankTransferConfig();
+    return NextResponse.json({ success: true, bank: toBankResponse(stored) });
   } catch (err: unknown) {
     return NextResponse.json(
       { success: false, error: safeErrorMessage(err, 'Failed to load bank transfer settings') },
@@ -42,7 +51,7 @@ export async function PUT(request: Request) {
     }
 
     const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
-    const current = await getBankTransferConfig();
+    const current = await getStoredBankTransferConfig();
 
     const nextEnabled =
       typeof body?.enabled === 'boolean' ? body.enabled : current.enabled;

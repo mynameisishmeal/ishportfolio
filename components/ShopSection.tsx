@@ -1,21 +1,19 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
-import Link from 'next/link';
 import { useStore } from '@/context/StoreContext';
-import { formatPrice, PRODUCT_TYPE_LABELS } from '@/lib/format';
+import { formatPrice, PRODUCT_TYPE_LABELS, toSafeHttpUrl } from '@/lib/format';
 import { Product } from '@/lib/types';
-import AccessKeyAuthForm, { NewlyCreatedKeyBanner } from './AccessKeyAuthForm';
+import { NewlyCreatedKeyBanner } from './AccessKeyAuthForm';
+import GoogleSignInButton from './GoogleSignInButton';
 import ShopCheckoutPanel from './ShopCheckoutPanel';
 import MotionReveal from './MotionReveal';
 import {
   Check,
-  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Copy,
   CreditCard,
-  KeyRound,
   Landmark,
   LogOut,
   Minus,
@@ -23,9 +21,14 @@ import {
   Plus,
   ReceiptText,
   Search,
-  ShoppingBag,
   X,
 } from 'lucide-react';
+import {
+  SFBag as ShoppingBag,
+  SFCheckCircle as CheckCircle2,
+  SFKey as KeyRound,
+  SFPerson as User,
+} from './AppleIcons';
 
 const PRODUCTS_PER_PAGE = 3;
 
@@ -46,21 +49,19 @@ function ProductPaymentButtons({
   size = 'card',
   onSelect,
 }: ProductPaymentButtonsProps) {
-  const neitherConfigured = !paystackEnabled && !bankTransferEnabled;
-  const showPaystack = paystackEnabled || neitherConfigured;
-  const showBank = bankTransferEnabled || neitherConfigured;
-  const twoCols = showPaystack && showBank;
+  if (!paystackEnabled && !bankTransferEnabled) return null;
 
+  const twoCols = paystackEnabled && bankTransferEnabled;
   const paddingClass = size === 'modal' ? 'gap-2 px-4 py-2.5' : 'gap-1.5 px-3 py-2';
   const iconClass = size === 'modal' ? 'h-4 w-4' : 'h-3.5 w-3.5';
   const gridGapClass = size === 'modal' ? 'gap-2.5' : 'gap-2';
 
   return (
     <div className={`grid ${twoCols ? 'grid-cols-2' : 'grid-cols-1'} ${gridGapClass}`}>
-      {showPaystack && (
+      {paystackEnabled && (
         <button
           type="button"
-          disabled={outOfStock || !paystackEnabled}
+          disabled={outOfStock}
           onClick={e => {
             e.stopPropagation();
             onSelect('Paystack');
@@ -68,14 +69,14 @@ function ProductPaymentButtons({
           className={`inline-flex items-center justify-center rounded-xl bg-amber-400 ${paddingClass} text-xs font-semibold text-zinc-950 transition hover:bg-amber-300 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500 cursor-pointer`}
         >
           <CreditCard className={iconClass} />
-          <span>{paystackEnabled ? paystackLabel : 'Disabled'}</span>
+          <span>{paystackLabel}</span>
         </button>
       )}
 
-      {showBank && (
+      {bankTransferEnabled && (
         <button
           type="button"
-          disabled={outOfStock || !bankTransferEnabled}
+          disabled={outOfStock}
           onClick={e => {
             e.stopPropagation();
             onSelect('Bank Transfer');
@@ -83,7 +84,7 @@ function ProductPaymentButtons({
           className={`inline-flex items-center justify-center rounded-xl bg-emerald-400 ${paddingClass} text-xs font-semibold text-zinc-950 transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500 cursor-pointer`}
         >
           <Landmark className={iconClass} />
-          <span>{bankTransferEnabled ? 'Bank Transfer' : 'Disabled'}</span>
+          <span>Bank Transfer</span>
         </button>
       )}
     </div>
@@ -98,14 +99,16 @@ export default function ShopSection() {
     accountUser,
     shopOrders,
     paymentConfig,
+    googleAuthEnabled,
     accountLoading,
     refreshAccount,
     signOutAccount,
+    setIsAuthModalOpen,
     goToPage,
+    containerClass,
   } = useStore();
 
   const [shopTab, setShopTab] = useState<'store' | 'orders'>('store');
-  const [showAuthModal, setShowAuthModal] = useState(false);
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
@@ -170,52 +173,64 @@ export default function ShopSection() {
   };
 
   return (
-    <section id="shop" className="overflow-x-clip px-6 py-10 sm:px-6 sm:py-14">
-      <div className="mx-auto max-w-6xl space-y-6">
+    <section id="shop" className="overflow-x-clip px-4 py-8 sm:px-6 sm:py-12">
+      <div className={`${containerClass} space-y-8`}>
         {/* Header */}
-        <MotionReveal mode="scroll">
+        <MotionReveal mode="mount">
           <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
             <div>
-              <div className="font-mono-code mb-2 inline-flex items-center gap-2 text-xs font-medium uppercase tracking-wider text-amber-300">
-                <ShoppingBag className="h-3.5 w-3.5" />
-                <span>Personal Shop</span>
-              </div>
-              <h2 className="font-display text-3xl font-bold tracking-tight text-zinc-100 sm:text-4xl">
-                Products, Templates &amp; Services
-              </h2>
-              <p className="mt-2 max-w-xl text-sm text-zinc-400 sm:text-base">
-                Checkout instantly on any card with Paystack or Direct Bank Transfer using your
-                unified Access Key.
+              <p className="mb-2 text-xs font-semibold uppercase tracking-[0.14em] text-amber-300">
+                Store
               </p>
+              <h2 className="font-display text-3xl font-bold tracking-[-0.03em] text-zinc-100 sm:text-5xl">
+                Products &amp; Services
+              </h2>
             </div>
-
-            <Link
-              href="/admin"
-              className="inline-flex items-center gap-1.5 self-start rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-xs font-medium text-zinc-300 transition hover:border-white/20 hover:text-white sm:self-auto"
-            >
-              <span>+ Add / Edit Products</span>
-            </Link>
+            <span className="font-mono-code text-xs text-zinc-500">
+              {filtered.length} {filtered.length === 1 ? 'item' : 'items'}
+            </span>
           </div>
         </MotionReveal>
 
-        {/* Unified Key Identity Strip */}
-        <div className="flex flex-col justify-between gap-3 rounded-2xl border border-white/[0.08] bg-zinc-900/55 p-4 sm:flex-row sm:items-center">
+        {/* Unified Account Identity Strip */}
+        <div className="flex flex-col justify-between gap-3 rounded-3xl bg-zinc-900/60 p-4 sm:flex-row sm:items-center sm:px-5">
           {accountLoading ? (
-            <div className="text-xs text-zinc-400">Checking your Access Key session...</div>
+            <div className="text-xs text-zinc-400">Checking your account session...</div>
           ) : accountUser ? (
             <>
               <div className="flex flex-wrap items-center gap-3 min-w-0">
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-400/30 bg-amber-400/10 text-amber-300">
-                  <KeyRound className="h-4 w-4" />
-                </div>
+                {toSafeHttpUrl(accountUser.avatarUrl) ? (
+                  <img
+                    src={toSafeHttpUrl(accountUser.avatarUrl)!}
+                    alt={accountUser.name}
+                    referrerPolicy="no-referrer"
+                    className="h-9 w-9 shrink-0 rounded-xl border border-white/15 object-cover"
+                  />
+                ) : (
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-400/30 bg-amber-400/10 text-amber-300">
+                    {accountUser.keyHint ? (
+                      <KeyRound className="h-4 w-4" />
+                    ) : (
+                      <User className="h-4 w-4" />
+                    )}
+                  </div>
+                )}
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="truncate text-sm font-semibold text-zinc-100">
                       {accountUser.name}
                     </span>
-                    <span className="font-mono-code rounded-md border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
-                      Key ••••-{accountUser.keyHint}
-                    </span>
+                    {accountUser.authProvider === 'google' ||
+                    accountUser.authProvider === 'both' ? (
+                      <span className="rounded-md border border-emerald-400/30 bg-emerald-400/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                        Google
+                      </span>
+                    ) : null}
+                    {accountUser.keyHint ? (
+                      <span className="font-mono-code rounded-md border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+                        Key ••••-{accountUser.keyHint}
+                      </span>
+                    ) : null}
                   </div>
                   <div className="truncate text-xs text-zinc-400">
                     {accountUser.email} · Shared across Shop &amp;{' '}
@@ -231,6 +246,18 @@ export default function ShopSection() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                {accountUser.authProvider === 'access_key' && googleAuthEnabled ? (
+                  <div className="w-auto">
+                    <GoogleSignInButton
+                      mode="customer"
+                      enabled={true}
+                      returnTo="/#shop"
+                      size="sm"
+                      label="Link Google"
+                      className="!w-auto"
+                    />
+                  </div>
+                ) : null}
                 <div className="inline-flex rounded-xl border border-white/10 bg-zinc-950 p-1">
                   <button
                     type="button"
@@ -278,23 +305,35 @@ export default function ShopSection() {
                 </div>
                 <div>
                   <div className="text-sm font-semibold text-zinc-100">
-                    Unified Shop &amp; Hosting Key
+                    Unified Shop &amp; Hosting Account
                   </div>
                   <p className="text-xs text-zinc-400">
-                    Sign in or generate one Access Key to check out via Paystack / Bank Transfer and
-                    track orders.
+                    Sign in with Google or generate one Access Key to check out via Paystack / Bank
+                    Transfer and track orders.
                   </p>
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={() => setShowAuthModal(true)}
-                className="inline-flex shrink-0 items-center gap-2 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300 cursor-pointer self-start sm:self-center"
-              >
-                <KeyRound className="h-3.5 w-3.5" />
-                <span>Create / Enter Key</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
+                {googleAuthEnabled ? (
+                  <GoogleSignInButton
+                    mode="customer"
+                    enabled={true}
+                    returnTo="/#shop"
+                    size="sm"
+                    label="Google Sign-In"
+                    className="!w-auto"
+                  />
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => setIsAuthModalOpen(true)}
+                  className="inline-flex shrink-0 items-center gap-2 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300 cursor-pointer"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  <span>Sign In / Access Key</span>
+                </button>
+              </div>
             </>
           )}
         </div>
@@ -307,10 +346,12 @@ export default function ShopSection() {
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-3.5">
               <div>
                 <h3 className="font-display text-base font-bold text-zinc-100">
-                  Orders for Key ••••-{accountUser.keyHint}
+                  {accountUser.keyHint
+                    ? `Orders for ${accountUser.name} (Key ••••-${accountUser.keyHint})`
+                    : `Orders for ${accountUser.name}`}
                 </h3>
                 <p className="text-xs text-zinc-400">
-                  Paid and pending Bank Transfer / Paystack purchases linked to your key.
+                  Paid and pending Bank Transfer / Paystack purchases linked to your account.
                 </p>
               </div>
               <button
@@ -455,10 +496,10 @@ export default function ShopSection() {
                         setSelectedCategory(cat);
                         setCurrentPage(1);
                       }}
-                      className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition cursor-pointer ${
+                      className={`rounded-full px-4 py-1.5 text-xs font-medium transition cursor-pointer ${
                         active
-                          ? 'bg-amber-400 text-zinc-950 font-semibold'
-                          : 'border border-white/10 bg-white/[0.02] text-zinc-400 hover:border-white/20 hover:text-zinc-200'
+                          ? 'btn-editorial-primary font-semibold'
+                          : 'bg-zinc-900/60 text-zinc-400 hover:text-zinc-100'
                       }`}
                     >
                       {cat === 'all' ? 'All Items' : cat}
@@ -468,7 +509,7 @@ export default function ShopSection() {
               </div>
 
               <div className="relative w-full sm:w-64">
-                <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+                <Search className="pointer-events-none absolute left-3.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
                 <input
                   type="text"
                   value={searchQuery}
@@ -476,40 +517,24 @@ export default function ShopSection() {
                     setSearchQuery(e.target.value);
                     setCurrentPage(1);
                   }}
-                  placeholder="Search products..."
-                  className="w-full rounded-xl border border-white/10 bg-zinc-900/70 py-2 pl-9 pr-3 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/50"
+                  placeholder="Search store..."
+                  className="w-full rounded-full border border-white/10 bg-zinc-900/60 py-2 pl-9 pr-4 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/50"
                 />
               </div>
             </div>
 
-            {/* Outer Products Container Card */}
-            <div className="rounded-2xl border border-white/[0.08] bg-zinc-900/45 p-5 sm:p-6">
-              <div className="mb-5 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-3.5">
-                <span className="font-mono-code text-xs text-zinc-400">
-                  {filtered.length === 0
-                    ? '0 items'
-                    : `Showing ${startIndex + 1}–${Math.min(
-                        startIndex + PRODUCTS_PER_PAGE,
-                        filtered.length
-                      )} of ${filtered.length} items`}
-                </span>
-                {totalPages > 1 ? (
-                  <span className="font-mono-code text-xs text-amber-300/90">
-                    Page {safePage} / {totalPages}
-                  </span>
-                ) : null}
-              </div>
-
+            {/* Airy Borderless Product Grid */}
+            <div>
               {filtered.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-white/10 bg-zinc-950/50 p-10 text-center">
-                  <Package className="mx-auto h-8 w-8 text-zinc-600" />
+                <div className="rounded-3xl bg-zinc-900/60 p-12 text-center">
+                  <Package className="mx-auto h-8 w-8 text-zinc-500" />
                   <p className="mt-3 text-sm font-medium text-zinc-300">No products found.</p>
                   <p className="mt-1 text-xs text-zinc-500">
-                    Try a different category or add new items in the Admin dashboard.
+                    Try a different category or search term.
                   </p>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3 lg:gap-5">
+                <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
                   {paginatedProducts.map((product, idx) => {
                     const outOfStock = product.stock === 0;
                     const lowStock = product.stock > 0 && product.stock <= 5;
@@ -517,26 +542,26 @@ export default function ShopSection() {
                       <MotionReveal
                         key={`${safePage}-${product.id}`}
                         mode="mount"
-                        delay={idx * 0.06}
-                        randomJitterMax={0.03}
+                        delay={idx * 0.05}
+                        randomJitterMax={0.02}
                         className="h-full"
                       >
                         <article
                           onClick={() => setActiveProduct(product)}
-                          className="group flex h-full cursor-pointer flex-col justify-between overflow-hidden rounded-2xl border border-white/[0.08] bg-zinc-950/75 transition duration-200 hover:-translate-y-1 hover:border-white/20 hover:bg-zinc-950"
+                          className="group flex h-full cursor-pointer flex-col justify-between overflow-hidden rounded-3xl bg-zinc-900/60 transition duration-300 hover:-translate-y-1"
                         >
                           <div>
                             {product.imageUrl ? (
-                              <div className="aspect-[16/10] w-full overflow-hidden border-b border-white/[0.06] bg-zinc-950">
+                              <div className="aspect-[16/10] w-full overflow-hidden bg-zinc-950/60">
                                 <img
                                   src={product.imageUrl}
                                   alt={product.title}
-                                  className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
+                                  className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.04]"
                                 />
                               </div>
                             ) : null}
 
-                            <div className="p-6">
+                            <div className="p-6 sm:p-7">
                               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                                 <div className="flex items-center gap-2">
                                   <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-zinc-300">
@@ -879,37 +904,6 @@ export default function ShopSection() {
               items={[{ product: quickCheckout.product, quantity: quickQty }]}
               initialMethod={quickCheckout.method}
               onOrderCompleted={() => setQuickCheckout(null)}
-            />
-          </div>
-        </div>
-      )}
-
-      {/* Unified Access Key Auth Modal (Shop Header Bar Trigger) */}
-      {showAuthModal && (
-        <div
-          data-modal-open="true"
-          onClick={() => setShowAuthModal(false)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
-        >
-          <div
-            onClick={e => e.stopPropagation()}
-            className="w-full max-w-md rounded-2xl border border-white/10 bg-zinc-950 p-5 shadow-2xl space-y-3"
-          >
-            <div className="flex items-center justify-between">
-              <span className="font-mono-code text-xs font-semibold uppercase tracking-wider text-amber-300">
-                Unified Account Session
-              </span>
-              <button
-                type="button"
-                onClick={() => setShowAuthModal(false)}
-                aria-label="Close key modal"
-                className="rounded-lg border border-white/10 p-1.5 text-zinc-400 hover:bg-white/5 hover:text-white cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <AccessKeyAuthForm
-              onAuthenticated={() => setShowAuthModal(false)}
             />
           </div>
         </div>

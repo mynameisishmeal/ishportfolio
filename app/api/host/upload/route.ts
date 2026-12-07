@@ -6,7 +6,8 @@ import {
   saveHostingZipChunk,
 } from '@/lib/store';
 import { notifyHostUploadToTelegram } from '@/lib/telegram';
-import { checkRateLimit, getClientIp, rateLimitHeaders } from '@/lib/rate-limit';
+import { validateZipSecurity } from '@/lib/zip-security';
+import { checkPersistentRateLimit, getClientIp, rateLimitHeaders } from '@/lib/rate-limit';
 import { safeErrorMessage, verifySameOrigin } from '@/lib/security';
 
 const MAX_ZIP_BYTES = 50 * 1024 * 1024; // 50 MB total via GridFS
@@ -38,7 +39,7 @@ export async function POST(request: Request) {
       }
 
       const ip = getClientIp(request);
-      const rate = checkRateLimit({
+      const rate = await checkPersistentRateLimit({
         namespace: 'host-upload',
         key: `${ip}:${user.id}`,
         maxRequests: 15,
@@ -104,7 +105,7 @@ export async function POST(request: Request) {
     // Mode 2: Chunk upload (<= 4 MB per request, supports up to 50 MB total on Vercel)
     if (mode === 'chunk') {
       const ip = getClientIp(request);
-      const rate = checkRateLimit({
+      const rate = await checkPersistentRateLimit({
         namespace: 'host-upload-chunk',
         key: `${ip}:${user.id}`,
         maxRequests: 120,
@@ -170,7 +171,7 @@ export async function POST(request: Request) {
 
     // Mode 3: Single-request upload (for small <= 4 MB files / backward compatibility)
     const ip = getClientIp(request);
-    const rate = checkRateLimit({
+    const rate = await checkPersistentRateLimit({
       namespace: 'host-upload',
       key: `${ip}:${user.id}`,
       maxRequests: 10,
@@ -218,6 +219,14 @@ export async function POST(request: Request) {
     if (buffer.length < 4 || buffer[0] !== 0x50 || buffer[1] !== 0x4b) {
       return NextResponse.json(
         { success: false, error: 'Uploaded file does not appear to be a valid ZIP archive.' },
+        { status: 400, headers: rlHeaders }
+      );
+    }
+
+    const secCheck = validateZipSecurity(buffer);
+    if (!secCheck.ok) {
+      return NextResponse.json(
+        { success: false, error: secCheck.error || 'ZIP archive failed security validation.' },
         { status: 400, headers: rlHeaders }
       );
     }

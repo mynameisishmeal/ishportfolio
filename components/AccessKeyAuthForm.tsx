@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import { useStore } from '@/context/StoreContext';
+import GoogleSignInButton from './GoogleSignInButton';
 import { Check, Copy, KeyRound } from 'lucide-react';
 
 export function NewlyCreatedKeyBanner() {
@@ -73,17 +74,19 @@ interface AccessKeyAuthFormProps {
   createTitle?: string;
   loginTitle?: string;
   helperText?: string;
+  returnTo?: string;
   onAuthenticated?: () => void;
 }
 
 export default function AccessKeyAuthForm({
   compact = false,
-  createTitle = 'Create Your Unique Access Key',
-  loginTitle = 'Login with Access Key',
-  helperText = 'No password needed — we generate a unique access key shared across Shop & Hosting and remember your session on this device.',
+  createTitle = 'Sign In or Create Access Key',
+  loginTitle = 'Sign In with Access Key',
+  helperText = 'Sign in with Google or generate a unique Access Key shared across Shop, Hosting, Contact, and Chat.',
+  returnTo,
   onAuthenticated,
 }: AccessKeyAuthFormProps) {
-  const { applyAuthSession } = useStore();
+  const { applyAuthSession, googleAuthEnabled } = useStore();
 
   const [authMode, setAuthMode] = useState<'create' | 'login'>('create');
   const [authName, setAuthName] = useState('');
@@ -175,6 +178,23 @@ export default function AccessKeyAuthForm({
           >
             Login with Key
           </button>
+        </div>
+      </div>
+
+      <div className="mb-4 space-y-3">
+        <GoogleSignInButton
+          mode="customer"
+          enabled={googleAuthEnabled}
+          returnTo={returnTo}
+          size={compact ? 'sm' : 'md'}
+          label="Continue with Google"
+        />
+        <div className="relative flex items-center justify-center">
+          <div className="h-px flex-1 bg-white/10" />
+          <span className="px-2.5 text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+            or use an access key
+          </span>
+          <div className="h-px flex-1 bg-white/10" />
         </div>
       </div>
 

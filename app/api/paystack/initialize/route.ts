@@ -2,13 +2,14 @@ import crypto from 'crypto';
 import { NextResponse } from 'next/server';
 import { getAuthenticatedHostUser } from '@/lib/host-auth';
 import {
+  countPendingOrdersByUser,
   createOrder,
   getPaystackConfig,
   rollbackOrderAndStock,
 } from '@/lib/store';
 import { initializePaystackTransaction } from '@/lib/paystack';
 import {
-  checkRateLimit,
+  checkPersistentRateLimit,
   detectBotPayload,
   getClientIp,
   rateLimitHeaders,
@@ -36,7 +37,7 @@ export async function POST(request: Request) {
     }
 
     const ip = getClientIp(request);
-    const rate = checkRateLimit({
+    const rate = await checkPersistentRateLimit({
       namespace: 'paystack-init',
       key: `${ip}:${user.id}`,
       maxRequests: 8,
@@ -73,6 +74,20 @@ export async function POST(request: Request) {
       );
     }
 
+    const sanitizedItems: { productId: string; quantity: number }[] = [];
+    for (const rawItem of items) {
+      const rec = rawItem as { productId?: unknown; quantity?: unknown };
+      const pid = typeof rec?.productId === 'string' ? rec.productId.trim() : '';
+      const qty = Number(rec?.quantity);
+      if (!pid || !Number.isInteger(qty) || qty < 1 || qty > 99) {
+        return NextResponse.json(
+          { success: false, error: 'Each item must have a valid product and integer quantity (1-99).' },
+          { status: 400, headers: rlHeaders }
+        );
+      }
+      sanitizedItems.push({ productId: pid, quantity: qty });
+    }
+
     if (!EMAIL_PATTERN.test(customerEmail)) {
       return NextResponse.json(
         { success: false, error: 'Please enter a valid email address for Paystack.' },
@@ -91,18 +106,27 @@ export async function POST(request: Request) {
       );
     }
 
+    const pendingPaystackCount = await countPendingOrdersByUser(user.id, 'Paystack');
+    if (pendingPaystackCount >= 5) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            'You already have several unpaid Paystack checkouts in progress. Please complete or wait for them to expire before starting another.',
+        },
+        { status: 429, headers: rlHeaders }
+      );
+    }
+
     const paymentReference = `PSK-${Date.now().toString(36).toUpperCase()}-${crypto
-      .randomBytes(4)
+      .randomBytes(8)
       .toString('hex')
       .toUpperCase()}`;
 
     const orderResult = await createOrder({
       userId: user.id,
       keyHint: user.keyHint,
-      items: items.map((i: { productId: string; quantity: number }) => ({
-        productId: String(i.productId),
-        quantity: Number(i.quantity) || 1,
-      })),
+      items: sanitizedItems,
       paymentMethod: 'Paystack',
       paymentStatus: 'pending',
       paymentReference,
@@ -139,7 +163,9 @@ export async function POST(request: Request) {
       reference: paymentReference,
       callbackUrl,
       metadata: {
+        kind: 'shop_order',
         orderId: order.id,
+        userId: user.id,
         customerName: order.customerName,
         itemsCount: order.items.length,
       },

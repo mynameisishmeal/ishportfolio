@@ -1,11 +1,13 @@
-import type { Metadata } from 'next';
+import type { Metadata, Viewport } from 'next';
 import './globals.css';
 import { StoreProvider } from '@/context/StoreContext';
 import CartDrawer from '@/components/CartDrawer';
 import OrderReceiptModal from '@/components/OrderReceiptModal';
 import PaystackReturnHandler from '@/components/PaystackReturnHandler';
+import AccountAuthModal from '@/components/AccountAuthModal';
 import {
   getBankTransferConfig,
+  getGoogleAuthConfig,
   getPaystackConfig,
   getProducts,
   getProfile,
@@ -13,6 +15,7 @@ import {
 } from '@/lib/store';
 import {
   DEFAULT_BANK_TRANSFER_CONFIG,
+  DEFAULT_GOOGLE_AUTH_CONFIG,
   INITIAL_PRODUCTS,
   INITIAL_PROFILE,
   INITIAL_PROJECTS,
@@ -22,23 +25,34 @@ import { getFontScalePx } from '@/lib/format';
 
 export const dynamic = 'force-dynamic';
 
+export const viewport: Viewport = {
+  themeColor: '#e9eaee',
+};
+
+const SITE_ICONS: Metadata['icons'] = {
+  icon: [
+    { url: '/icon.svg', type: 'image/svg+xml' },
+    { url: '/favicon-96x96.png', sizes: '96x96', type: 'image/png' },
+    { url: '/favicon.ico', sizes: 'any' },
+  ],
+  apple: [{ url: '/apple-touch-icon.png', sizes: '180x180', type: 'image/png' }],
+};
+
 export async function generateMetadata(): Promise<Metadata> {
   try {
     const profile = await getProfile();
     return {
       title: `${profile.brandTitle || profile.name} — Portfolio & Shop`,
       description: profile.bio,
-      icons: {
-        icon: '/icon.svg',
-      },
+      manifest: '/site.webmanifest',
+      icons: SITE_ICONS,
     };
   } catch {
     return {
       title: `${INITIAL_PROFILE.brandTitle} — Portfolio & Shop`,
       description: INITIAL_PROFILE.bio,
-      icons: {
-        icon: '/icon.svg',
-      },
+      manifest: '/site.webmanifest',
+      icons: SITE_ICONS,
     };
   }
 }
@@ -56,19 +70,24 @@ export default async function RootLayout({
     bankTransferEnabled: false,
     bankTransfer: null,
   };
+  let initialGoogleAuthEnabled = false;
 
   try {
-    const [loadedProfile, loadedProjects, loadedProducts, paystackCfg, bankCfg] =
+    const [loadedProfile, loadedProjects, loadedProducts, paystackCfg, bankCfg, googleCfg] =
       await Promise.all([
         getProfile(),
         getProjects(),
         getProducts(),
         getPaystackConfig().catch(() => ({ enabled: false, secretKey: '', publicKey: '' })),
         getBankTransferConfig().catch(() => DEFAULT_BANK_TRANSFER_CONFIG),
+        getGoogleAuthConfig().catch(() => DEFAULT_GOOGLE_AUTH_CONFIG),
       ]);
     profile = loadedProfile;
     projects = loadedProjects;
     products = loadedProducts;
+    initialGoogleAuthEnabled = Boolean(
+      googleCfg.enabled && googleCfg.clientId && googleCfg.clientSecret
+    );
     const bankTransferEnabled = Boolean(
       bankCfg.enabled && bankCfg.bankName && bankCfg.accountName && bankCfg.accountNumber
     );
@@ -89,20 +108,31 @@ export default async function RootLayout({
     console.warn('MongoDB unavailable during SSR, using fallback defaults:', reason);
   }
 
-  const rootFontPx = getFontScalePx(profile.fontScale);
+  const rootFontPx = getFontScalePx('medium');
+  const preHydrationScript = `(function(){try{var t=localStorage.getItem('ish_theme_mode_v2');if(t==='light'||t==='dark'){document.documentElement.dataset.theme=t;}else{document.documentElement.dataset.theme='light';}var f=localStorage.getItem('ish_font_scale_v1');if(f==='small'){document.documentElement.style.fontSize='12px';}else if(f==='large'){document.documentElement.style.fontSize='16px';}else{document.documentElement.style.fontSize='14px';}}catch(e){}})();`;
 
   return (
-    <html lang="en" style={{ fontSize: `${rootFontPx}px` }}>
+    <html
+      lang="en"
+      data-theme="light"
+      suppressHydrationWarning
+      style={{ fontSize: `${rootFontPx}px` }}
+    >
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: preHydrationScript }} />
+      </head>
       <body>
         <StoreProvider
           initialProfile={profile}
           initialProjects={projects}
           initialProducts={products}
           initialPaymentConfig={initialPaymentConfig}
+          initialGoogleAuthEnabled={initialGoogleAuthEnabled}
         >
           {children}
           <CartDrawer />
           <OrderReceiptModal />
+          <AccountAuthModal />
           <PaystackReturnHandler />
         </StoreProvider>
       </body>

@@ -8,7 +8,7 @@ import {
   sendVisitorChatMessage,
 } from '@/lib/store';
 import {
-  checkMultiRateLimit,
+  checkMultiPersistentRateLimit,
   checkRateLimit,
   detectBotPayload,
   getClientIp,
@@ -16,6 +16,7 @@ import {
 } from '@/lib/rate-limit';
 import { notifyChatToTelegram } from '@/lib/telegram';
 import {
+  isSecureRequest,
   safeErrorMessage,
   signVisitorChatToken,
   verifySameOrigin,
@@ -32,9 +33,7 @@ function attachVisitorCookie(
   signedToken: string,
   request: Request
 ): NextResponse {
-  const isHttps =
-    request.headers.get('x-forwarded-proto') === 'https' ||
-    request.url.startsWith('https://');
+  const isHttps = isSecureRequest(request);
   response.cookies.set(VISITOR_CHAT_COOKIE, signedToken, {
     httpOnly: true,
     sameSite: 'lax',
@@ -109,7 +108,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ success: false, error: botError }, { status: 400 });
     }
 
-    const rate = checkMultiRateLimit([
+    const rate = await checkMultiPersistentRateLimit([
       { namespace: 'chat-burst', key: ip, maxRequests: 10, windowMs: 60_000 },
       { namespace: 'chat-sustained', key: ip, maxRequests: 35, windowMs: 15 * 60_000 },
     ]);

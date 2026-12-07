@@ -10,6 +10,7 @@ export default function OrdersMessagesManager() {
   const [messages, setMessages] = useState<ContactMessage[]>([]);
   const [loading, setLoading] = useState(true);
   const [orderSearch, setOrderSearch] = useState('');
+  const [actionError, setActionError] = useState('');
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -18,11 +19,15 @@ export default function OrdersMessagesManager() {
         fetch('/api/orders', { cache: 'no-store' }),
         fetch('/api/messages', { cache: 'no-store' }),
       ]);
-      const [ordData, msgData] = await Promise.all([ordRes.json(), msgRes.json()]);
-      if (ordData.success && Array.isArray(ordData.orders)) setOrders(ordData.orders);
-      if (msgData.success && Array.isArray(msgData.messages)) setMessages(msgData.messages);
+      const [ordData, msgData] = await Promise.all([
+        ordRes.json().catch(() => null),
+        msgRes.json().catch(() => null),
+      ]);
+      if (ordData?.success && Array.isArray(ordData.orders)) setOrders(ordData.orders);
+      if (msgData?.success && Array.isArray(msgData.messages)) setMessages(msgData.messages);
     } catch (err) {
       console.error('Failed to fetch orders/messages:', err);
+      setActionError('Failed to load orders and messages.');
     } finally {
       setLoading(false);
     }
@@ -33,43 +38,93 @@ export default function OrdersMessagesManager() {
   }, [loadData]);
 
   const handleOrderStatus = async (id: string, status: OrderStatus) => {
-    const res = await fetch(`/api/orders/${id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status }),
-    });
-    if (res.ok) loadData();
+    setActionError('');
+    try {
+      const res = await fetch(`/api/orders/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setActionError(data?.error || 'Could not update order status.');
+        return;
+      }
+      await loadData();
+    } catch {
+      setActionError('Network error updating order status.');
+    }
   };
 
   const handleMarkOrderPaid = async (id: string) => {
-    const paymentStatus: PaymentStatus = 'paid';
-    const res = await fetch(`/api/orders/${id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ paymentStatus }),
-    });
-    if (res.ok) loadData();
+    setActionError('');
+    try {
+      const paymentStatus: PaymentStatus = 'paid';
+      const res = await fetch(`/api/orders/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paymentStatus }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setActionError(data?.error || 'Could not mark order as paid.');
+        return;
+      }
+      await loadData();
+    } catch {
+      setActionError('Network error updating order payment status.');
+    }
   };
 
   const handleDeleteOrder = async (id: string) => {
     if (!confirm(`Delete order ${id}?`)) return;
-    const res = await fetch(`/api/orders/${id}`, { method: 'DELETE' });
-    if (res.ok) loadData();
+    setActionError('');
+    try {
+      const res = await fetch(`/api/orders/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setActionError(data?.error || 'Could not delete order.');
+        return;
+      }
+      await loadData();
+    } catch {
+      setActionError('Network error deleting order.');
+    }
   };
 
   const handleToggleRead = async (msg: ContactMessage) => {
-    const res = await fetch(`/api/messages/${msg.id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ read: !msg.read }),
-    });
-    if (res.ok) loadData();
+    setActionError('');
+    try {
+      const res = await fetch(`/api/messages/${encodeURIComponent(msg.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ read: !msg.read }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setActionError(data?.error || 'Could not update message.');
+        return;
+      }
+      await loadData();
+    } catch {
+      setActionError('Network error updating message.');
+    }
   };
 
   const handleDeleteMessage = async (id: string) => {
     if (!confirm('Delete this message?')) return;
-    const res = await fetch(`/api/messages/${id}`, { method: 'DELETE' });
-    if (res.ok) loadData();
+    setActionError('');
+    try {
+      const res = await fetch(`/api/messages/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setActionError(data?.error || 'Could not delete message.');
+        return;
+      }
+      await loadData();
+    } catch {
+      setActionError('Network error deleting message.');
+    }
   };
 
   if (loading) {
@@ -77,6 +132,12 @@ export default function OrdersMessagesManager() {
   }
 
   return (
+    <div className="space-y-4">
+      {actionError ? (
+        <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-300">
+          {actionError}
+        </div>
+      ) : null}
     <div className="grid grid-cols-1 gap-8 lg:grid-cols-2">
       {/* Orders Panel */}
       <div className="space-y-4">
@@ -266,6 +327,7 @@ export default function OrdersMessagesManager() {
           </div>
         )}
       </div>
+    </div>
     </div>
   );
 }

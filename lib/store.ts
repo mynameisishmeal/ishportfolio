@@ -3,36 +3,70 @@ import path from 'path';
 import crypto from 'crypto';
 import { Binary, Db, GridFSBucket, ObjectId } from 'mongodb';
 import { getDb } from './mongodb';
+import { validateZipSecurity } from './zip-security';
 import {
+  AdminDeployedApp,
   AdminSettings,
   AppDataStore,
   BankTransferConfig,
   ChatMessage,
   ChatThread,
+  CloudflareAccountRecord,
   ContactMessage,
+  CustomDomainSetupMethod,
+  DomainRouteRecord,
+  DomainRouteStatus,
+  GoogleAuthConfig,
+  HostAgentConfig,
+  HostAuditEvent,
+  HostBuildPlan,
+  HostDomainMode,
+  HostedProject,
+  HostedProjectStatus,
+  HostEgressMode,
+  HostEngine,
+  HostHtaccessReport,
   HostingConfig,
   HostingRequest,
   HostingStatus,
+  HostPoolDomain,
+  HostPoolDomainMode,
+  HostPoolDomainStatus,
+  HostRuntimeType,
   HostSessionDoc,
+  HostStackType,
   HostUser,
+  HostUserNotification,
   Order,
   OrderStatus,
   PaymentStatus,
   PaystackConfig,
   Product,
   ProjectItem,
+  PublicCloudflareAccount,
   PublicHostUser,
+  PublicUserCloudflareAccount,
   SiteProfile,
   TelegramConfig,
+  UserCloudflareAccountRecord,
+  UserCustomDomainRecord,
+  VpnProfileRecord,
+  VpnProfileStatus,
 } from './types';
 import {
   createInitialStore,
   DEFAULT_BANK_TRANSFER_CONFIG,
+  DEFAULT_GOOGLE_AUTH_CONFIG,
+  DEFAULT_HOST_AGENT_CONFIG,
   DEFAULT_HOSTING_CONFIG,
   DEFAULT_PAYSTACK_CONFIG,
   DEFAULT_TELEGRAM_CONFIG,
   INITIAL_PROFILE,
+  resolveBankTransferConfigWithEnv,
+  resolveHostAgentConfigWithEnv,
+  resolvePaystackConfigWithEnv,
 } from './data';
+import { isProtectedWorkload, isReservedHostPort } from './host-agent';
 
 const LEGACY_FILE_PATH = path.join(process.cwd(), '.portfolio-data.json');
 
@@ -53,7 +87,13 @@ declare global {
   // eslint-disable-next-line no-var
   var __ishChatIndexPromise: Promise<void> | undefined;
   // eslint-disable-next-line no-var
-  var __ishHostIndexV2Promise: Promise<void> | undefined;
+  var __ishOrderIndexPromise: Promise<void> | undefined;
+  // eslint-disable-next-line no-var
+  var __ishHostIndexV3Promise: Promise<void> | undefined;
+  // eslint-disable-next-line no-var
+  var __ishHostControlIndexPromise: Promise<void> | undefined;
+  // eslint-disable-next-line no-var
+  var __ishLastOrderExpirySweepAt: number | undefined;
 }
 
 function readLegacyFileIfPresent(): AppDataStore | null {
@@ -243,8 +283,81 @@ export async function deleteProject(id: string): Promise<boolean> {
 }
 
 // Products
+const PAYSTACK_ORDER_HOLD_MS = 45 * 60_000; // Release finite stock if Paystack checkout abandoned >45m
+const BANK_ORDER_HOLD_MS = 24 * 60 * 60_000; // Release finite stock if unpaid Bank Transfer >24h
+const EXPIRY_SWEEP_INTERVAL_MS = 60_000;
+
+async function ensureOrderIndexes(db: Db): Promise<void> {
+  if (!globalThis.__ishOrderIndexPromise) {
+    globalThis.__ishOrderIndexPromise = (async () => {
+      const ordCol = db.collection('orders');
+      await Promise.all([
+        ordCol.createIndex({ id: 1 }, { unique: true }).catch(() => undefined),
+        ordCol.createIndex({ userId: 1, createdAt: -1 }).catch(() => undefined),
+        ordCol
+          .createIndex({ paymentReference: 1 }, { unique: true, sparse: true })
+          .catch(() => undefined),
+        ordCol
+          .createIndex({ paystackTransactionId: 1 }, { unique: true, sparse: true })
+          .catch(() => undefined),
+      ]);
+    })().catch(err => {
+      globalThis.__ishOrderIndexPromise = undefined;
+      throw err;
+    });
+  }
+  await globalThis.__ishOrderIndexPromise;
+}
+
+async function expireStalePendingOrders(db: Db): Promise<void> {
+  const now = Date.now();
+  if (
+    globalThis.__ishLastOrderExpirySweepAt &&
+    now - globalThis.__ishLastOrderExpirySweepAt < EXPIRY_SWEEP_INTERVAL_MS
+  ) {
+    return;
+  }
+  globalThis.__ishLastOrderExpirySweepAt = now;
+
+  const paystackCutoffIso = new Date(now - PAYSTACK_ORDER_HOLD_MS).toISOString();
+  const bankCutoffIso = new Date(now - BANK_ORDER_HOLD_MS).toISOString();
+  const ordCol = db.collection<Order>('orders');
+  const staleDocs = await ordCol
+    .find(
+      {
+        paymentStatus: 'pending',
+        status: 'pending',
+        stockRestored: { $ne: true },
+        $or: [
+          { paymentMethod: 'Paystack', createdAt: { $lt: paystackCutoffIso } },
+          { paymentMethod: 'Bank Transfer', createdAt: { $lt: bankCutoffIso } },
+        ],
+      },
+      { projection: { id: 1 } }
+    )
+    .limit(30)
+    .toArray();
+
+  for (const doc of staleDocs) {
+    const expired = await ordCol.findOneAndUpdate(
+      {
+        id: doc.id,
+        paymentStatus: 'pending',
+        status: 'pending',
+        stockRestored: { $ne: true },
+      },
+      { $set: { status: 'cancelled', paymentStatus: 'failed', stockRestored: true } },
+      { returnDocument: 'after', projection: { _id: 0 } }
+    );
+    if (expired) {
+      await restoreOrderStock(db, expired.items);
+    }
+  }
+}
+
 export async function getProducts(includeInactive = false): Promise<Product[]> {
   const db = await readyDb();
+  await expireStalePendingOrders(db).catch(() => undefined);
   const filter = includeInactive ? {} : { active: { $ne: false } };
   return db
     .collection<Product>('products')
@@ -318,6 +431,21 @@ async function restoreOrderStock(db: Db, items: Order['items']): Promise<void> {
   }
 }
 
+export async function countPendingOrdersByUser(
+  userId: string,
+  paymentMethod?: 'Paystack' | 'Bank Transfer'
+): Promise<number> {
+  const db = await readyDb();
+  await ensureOrderIndexes(db);
+  await expireStalePendingOrders(db).catch(() => undefined);
+  return db.collection<Order>('orders').countDocuments({
+    userId,
+    paymentStatus: 'pending',
+    status: 'pending',
+    ...(paymentMethod ? { paymentMethod } : {}),
+  });
+}
+
 export async function createOrder(input: {
   userId?: string;
   keyHint?: string;
@@ -330,6 +458,8 @@ export async function createOrder(input: {
   notes?: string;
 }): Promise<{ order?: Order; error?: string }> {
   const db = await readyDb();
+  await ensureOrderIndexes(db);
+  await expireStalePendingOrders(db).catch(() => undefined);
   if (!input.items || input.items.length === 0) {
     return { error: 'Cart is empty.' };
   }
@@ -423,8 +553,12 @@ export async function createOrder(input: {
 
   try {
     await db.collection<Order>('orders').insertOne({ ...order });
-  } catch (err) {
+  } catch (err: unknown) {
     await rollbackStock();
+    const mongoErr = err as { code?: number } | null;
+    if (mongoErr?.code === 11000) {
+      return { error: 'Duplicate payment reference detected. Please retry with a fresh code.' };
+    }
     throw err;
   }
   return { order };
@@ -432,6 +566,8 @@ export async function createOrder(input: {
 
 export async function getOrdersByUserId(userId: string): Promise<Order[]> {
   const db = await readyDb();
+  await ensureOrderIndexes(db);
+  await expireStalePendingOrders(db).catch(() => undefined);
   return db
     .collection<Order>('orders')
     .find({ userId }, { projection: { _id: 0 } })
@@ -441,6 +577,7 @@ export async function getOrdersByUserId(userId: string): Promise<Order[]> {
 
 export async function getOrderByPaymentReference(reference: string): Promise<Order | null> {
   const db = await readyDb();
+  await ensureOrderIndexes(db);
   const doc = await db
     .collection<Order>('orders')
     .findOne({ paymentReference: reference }, { projection: { _id: 0 } });
@@ -448,15 +585,47 @@ export async function getOrderByPaymentReference(reference: string): Promise<Ord
 }
 
 export async function markOrderPaidByReference(
-  reference: string
-): Promise<{ order: Order | null; newlyPaid: boolean }> {
+  reference: string,
+  paystackTransactionId?: string
+): Promise<{ order: Order | null; newlyPaid: boolean; error?: string }> {
   const db = await readyDb();
+  await ensureOrderIndexes(db);
   const col = db.collection<Order>('orders');
   const now = new Date().toISOString();
+  const cleanTxId = paystackTransactionId?.trim() || '';
 
+  // Block Paystack transaction ID replay across two different orders
+  if (cleanTxId) {
+    const txConflict = await col.findOne(
+      { paystackTransactionId: cleanTxId, paymentReference: { $ne: reference } },
+      { projection: { id: 1 } }
+    );
+    if (txConflict) {
+      return {
+        order: null,
+        newlyPaid: false,
+        error: 'This Paystack transaction ID was already applied to another order.',
+      };
+    }
+  }
+
+  // Normal path: pending Paystack order whose stock is still reserved
   const updated = await col.findOneAndUpdate(
-    { paymentReference: reference, paymentStatus: { $ne: 'paid' } },
-    { $set: { paymentStatus: 'paid', status: 'completed', paidAt: now } },
+    {
+      paymentReference: reference,
+      paymentMethod: 'Paystack',
+      paymentStatus: 'pending',
+      status: 'pending',
+      stockRestored: { $ne: true },
+    },
+    {
+      $set: {
+        paymentStatus: 'paid',
+        status: 'completed',
+        paidAt: now,
+        ...(cleanTxId ? { paystackTransactionId: cleanTxId } : {}),
+      },
+    },
     { returnDocument: 'after', projection: { _id: 0 } }
   );
 
@@ -465,7 +634,69 @@ export async function markOrderPaidByReference(
   }
 
   const existing = await col.findOne({ paymentReference: reference }, { projection: { _id: 0 } });
-  return { order: existing ?? null, newlyPaid: false };
+  if (!existing) {
+    return { order: null, newlyPaid: false };
+  }
+  if (existing.paymentStatus === 'paid') {
+    return { order: existing, newlyPaid: false };
+  }
+  if (existing.paymentMethod !== 'Paystack') {
+    return {
+      order: null,
+      newlyPaid: false,
+      error: 'Order was not created for Paystack checkout.',
+    };
+  }
+
+  // Late verified Paystack payment after expiry released stock: attempt safe stock re-reservation
+  const prodCol = db.collection<Product>('products');
+  const reDeducted: { productId: string; quantity: number }[] = [];
+  let stockReclaimed = true;
+  for (const item of existing.items) {
+    const prod = await prodCol.findOne({ id: item.productId }, { projection: { _id: 0 } });
+    if (!prod) {
+      stockReclaimed = false;
+      break;
+    }
+    if (prod.stock >= 0) {
+      const ok = await prodCol.findOneAndUpdate(
+        { id: prod.id, stock: { $gte: item.quantity } },
+        { $inc: { stock: -item.quantity } },
+        { returnDocument: 'after' }
+      );
+      if (!ok) {
+        stockReclaimed = false;
+        break;
+      }
+      reDeducted.push({ productId: prod.id, quantity: item.quantity });
+    }
+  }
+  if (!stockReclaimed) {
+    for (const d of reDeducted) {
+      await prodCol.updateOne({ id: d.productId, stock: { $gte: 0 } }, { $inc: { stock: d.quantity } });
+    }
+  }
+
+  const lateNote = stockReclaimed
+    ? existing.notes || ''
+    : `${existing.notes ? `${existing.notes} | ` : ''}[LATE PAYSTACK PAYMENT AFTER EXPIRY — CHECK STOCK / REFUND]`;
+
+  const lateUpdated = await col.findOneAndUpdate(
+    { paymentReference: reference, paymentMethod: 'Paystack', paymentStatus: { $ne: 'paid' } },
+    {
+      $set: {
+        paymentStatus: 'paid',
+        status: stockReclaimed ? 'completed' : 'pending',
+        stockRestored: !stockReclaimed,
+        paidAt: now,
+        notes: lateNote,
+        ...(cleanTxId ? { paystackTransactionId: cleanTxId } : {}),
+      },
+    },
+    { returnDocument: 'after', projection: { _id: 0 } }
+  );
+
+  return { order: lateUpdated ?? existing, newlyPaid: Boolean(lateUpdated) };
 }
 
 export async function rollbackOrderAndStock(orderId: string): Promise<void> {
@@ -603,6 +834,17 @@ function normalizeSettings(raw?: Partial<AdminSettings>): AdminSettings {
       ...DEFAULT_HOSTING_CONFIG,
       ...(raw?.hosting || {}),
     },
+    googleAuth: {
+      ...DEFAULT_GOOGLE_AUTH_CONFIG,
+      ...(raw?.googleAuth || {}),
+      adminEmails: Array.isArray(raw?.googleAuth?.adminEmails)
+        ? raw.googleAuth.adminEmails
+        : [...DEFAULT_GOOGLE_AUTH_CONFIG.adminEmails],
+    },
+    hostAgent: {
+      ...DEFAULT_HOST_AGENT_CONFIG,
+      ...(raw?.hostAgent || {}),
+    },
   };
 }
 
@@ -660,7 +902,7 @@ export async function updateTelegramConfig(
   return nextTelegram;
 }
 
-export async function getPaystackConfig(): Promise<PaystackConfig> {
+export async function getStoredPaystackConfig(): Promise<PaystackConfig> {
   const settings = await getSettings();
   return {
     ...DEFAULT_PAYSTACK_CONFIG,
@@ -668,10 +910,21 @@ export async function getPaystackConfig(): Promise<PaystackConfig> {
   };
 }
 
+export async function getPaystackConfig(): Promise<PaystackConfig> {
+  let stored: Partial<PaystackConfig> | null = null;
+  try {
+    const settings = await getSettings();
+    stored = settings.paystack || null;
+  } catch {
+    stored = null;
+  }
+  return resolvePaystackConfigWithEnv(stored).config;
+}
+
 export async function updatePaystackConfig(
   updates: Partial<PaystackConfig>
 ): Promise<PaystackConfig> {
-  const current = await getPaystackConfig();
+  const current = await getStoredPaystackConfig();
   const nextPaystack: PaystackConfig = {
     ...current,
     ...updates,
@@ -680,7 +933,7 @@ export async function updatePaystackConfig(
   return nextPaystack;
 }
 
-export async function getBankTransferConfig(): Promise<BankTransferConfig> {
+export async function getStoredBankTransferConfig(): Promise<BankTransferConfig> {
   const settings = await getSettings();
   return {
     ...DEFAULT_BANK_TRANSFER_CONFIG,
@@ -688,10 +941,21 @@ export async function getBankTransferConfig(): Promise<BankTransferConfig> {
   };
 }
 
+export async function getBankTransferConfig(): Promise<BankTransferConfig> {
+  let stored: Partial<BankTransferConfig> | null = null;
+  try {
+    const settings = await getSettings();
+    stored = settings.bankTransfer || null;
+  } catch {
+    stored = null;
+  }
+  return resolveBankTransferConfigWithEnv(stored).config;
+}
+
 export async function updateBankTransferConfig(
   updates: Partial<BankTransferConfig>
 ): Promise<BankTransferConfig> {
-  const current = await getBankTransferConfig();
+  const current = await getStoredBankTransferConfig();
   const nextBankTransfer: BankTransferConfig = {
     ...current,
     ...updates,
@@ -718,6 +982,95 @@ export async function updateHostingConfig(
   };
   await updateSettings({ hosting: nextHosting });
   return nextHosting;
+}
+
+export async function getStoredHostAgentConfig(): Promise<HostAgentConfig> {
+  const settings = await getSettings();
+  return {
+    ...DEFAULT_HOST_AGENT_CONFIG,
+    ...(settings.hostAgent || {}),
+  };
+}
+
+export async function getHostAgentConfig(): Promise<HostAgentConfig> {
+  let stored: Partial<HostAgentConfig> | null = null;
+  try {
+    const settings = await getSettings();
+    stored = settings.hostAgent || null;
+  } catch {
+    stored = null;
+  }
+  return resolveHostAgentConfigWithEnv(stored).config;
+}
+
+export async function updateHostAgentConfig(
+  updates: Partial<HostAgentConfig>
+): Promise<HostAgentConfig> {
+  const current = await getStoredHostAgentConfig();
+  const nextAgent: HostAgentConfig = {
+    ...current,
+    ...updates,
+  };
+  await updateSettings({ hostAgent: nextAgent });
+  return nextAgent;
+}
+
+export async function getGoogleAuthConfig(): Promise<GoogleAuthConfig> {
+  let stored: Partial<GoogleAuthConfig> | null = null;
+  try {
+    const settings = await getSettings();
+    stored = settings.googleAuth || null;
+  } catch {
+    stored = null;
+  }
+  const envClientId = (process.env.GOOGLE_CLIENT_ID || '').trim();
+  const envClientSecret = (process.env.GOOGLE_CLIENT_SECRET || '').trim();
+  const envAdminEmails = (process.env.ADMIN_GOOGLE_EMAILS || '')
+    .split(/[\n,;]+/)
+    .map(e => e.trim().toLowerCase())
+    .filter(Boolean);
+
+  if (stored && stored.clientId && stored.clientSecret) {
+    return {
+      ...DEFAULT_GOOGLE_AUTH_CONFIG,
+      ...stored,
+      adminEmails:
+        Array.isArray(stored.adminEmails) && stored.adminEmails.length > 0
+          ? stored.adminEmails
+          : envAdminEmails,
+    };
+  }
+
+  if (envClientId && envClientSecret) {
+    return {
+      enabled: true,
+      clientId: envClientId,
+      clientSecret: envClientSecret,
+      adminEmails:
+        Array.isArray(stored?.adminEmails) && stored.adminEmails.length > 0
+          ? stored.adminEmails
+          : envAdminEmails,
+    };
+  }
+
+  return {
+    ...DEFAULT_GOOGLE_AUTH_CONFIG,
+    ...(stored || {}),
+    adminEmails: Array.isArray(stored?.adminEmails) ? stored.adminEmails : envAdminEmails,
+  };
+}
+
+export async function updateGoogleAuthConfig(
+  updates: Partial<GoogleAuthConfig>
+): Promise<GoogleAuthConfig> {
+  const current = await getGoogleAuthConfig();
+  const nextGoogle: GoogleAuthConfig = {
+    ...current,
+    ...updates,
+    adminEmails: Array.isArray(updates.adminEmails) ? updates.adminEmails : current.adminEmails,
+  };
+  await updateSettings({ googleAuth: nextGoogle });
+  return nextGoogle;
 }
 
 // Image Uploads stored in MongoDB (works locally and on serverless hosts)
@@ -916,17 +1269,27 @@ export async function deleteChatThread(chatId: string): Promise<boolean> {
 const HOST_SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 90; // 90 days
 
 async function ensureHostIndexes(db: Db) {
-  if (!globalThis.__ishHostIndexV2Promise) {
-    globalThis.__ishHostIndexV2Promise = (async () => {
+  if (!globalThis.__ishHostIndexV3Promise) {
+    globalThis.__ishHostIndexV3Promise = (async () => {
       await db.collection('host_users').dropIndex('email_1').catch(() => undefined);
+      // Upgrade legacy non-unique paymentReference_1 index to unique sparse
+      await db.collection('host_requests').dropIndex('paymentReference_1').catch(() => undefined);
       await Promise.all([
         db.collection('host_users').createIndex({ id: 1 }, { unique: true }),
         db.collection('host_users').createIndex({ keyHash: 1 }, { unique: true, sparse: true }),
+        db.collection('host_users').createIndex({ googleSub: 1 }, { unique: true, sparse: true }),
         db.collection('host_sessions').createIndex({ id: 1 }, { unique: true }),
         db.collection('host_sessions').createIndex({ userId: 1 }),
         db.collection('host_requests').createIndex({ id: 1 }, { unique: true }),
         db.collection('host_requests').createIndex({ userId: 1, updatedAt: -1 }),
-        db.collection('host_requests').createIndex({ paymentReference: 1 }, { sparse: true }),
+        db
+          .collection('host_requests')
+          .createIndex({ paymentReference: 1 }, { unique: true, sparse: true })
+          .catch(() => undefined),
+        db
+          .collection('host_requests')
+          .createIndex({ paystackTransactionId: 1 }, { unique: true, sparse: true })
+          .catch(() => undefined),
         db
           .collection('host_upload_chunks')
           .createIndex({ uploadId: 1, chunkIndex: 1 }, { unique: true }),
@@ -935,21 +1298,98 @@ async function ensureHostIndexes(db: Db) {
           .createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
       ]);
     })().catch(err => {
-      globalThis.__ishHostIndexV2Promise = undefined;
+      globalThis.__ishHostIndexV3Promise = undefined;
       throw err;
     });
   }
-  await globalThis.__ishHostIndexV2Promise;
+  await globalThis.__ishHostIndexV3Promise;
 }
 
 function toPublicHostUser(user: HostUser): PublicHostUser {
+  const authProvider =
+    user.authProvider ||
+    (user.googleSub ? (user.keyHash ? 'both' : 'google') : 'access_key');
   return {
     id: user.id,
     name: user.name,
     email: user.email,
-    keyHint: user.keyHint || '••••',
+    keyHint: user.keyHint || '',
+    ...(user.avatarUrl ? { avatarUrl: user.avatarUrl } : {}),
+    authProvider,
     createdAt: user.createdAt,
   };
+}
+
+export async function findOrCreateGoogleHostUser(input: {
+  googleSub: string;
+  email: string;
+  name: string;
+  avatarUrl?: string;
+  linkToUserId?: string;
+}): Promise<PublicHostUser> {
+  const db = await readyDb();
+  await ensureHostIndexes(db);
+  const col = db.collection<HostUser>('host_users');
+  const cleanEmail = input.email.trim().toLowerCase();
+  const cleanName = input.name.trim().slice(0, 80) || cleanEmail.split('@')[0] || 'Client';
+
+  const bySub = await col.findOne({ googleSub: input.googleSub }, { projection: { _id: 0 } });
+  if (bySub) {
+    const patch: Partial<HostUser> = {
+      name: cleanName || bySub.name,
+      email: cleanEmail || bySub.email,
+      ...(input.avatarUrl ? { avatarUrl: input.avatarUrl } : {}),
+      authProvider: bySub.keyHash ? 'both' : 'google',
+    };
+    const updated = await col.findOneAndUpdate(
+      { id: bySub.id },
+      { $set: patch },
+      { returnDocument: 'after', projection: { _id: 0 } }
+    );
+    return toPublicHostUser(updated ?? { ...bySub, ...patch });
+  }
+
+  if (input.linkToUserId) {
+    const existing = await col.findOne(
+      { id: input.linkToUserId },
+      { projection: { _id: 0 } }
+    );
+    if (existing && !existing.googleSub) {
+      const patch: Partial<HostUser> = {
+        googleSub: input.googleSub,
+        ...(input.avatarUrl ? { avatarUrl: input.avatarUrl } : {}),
+        authProvider: existing.keyHash ? 'both' : 'google',
+      };
+      const updated = await col.findOneAndUpdate(
+        { id: existing.id },
+        { $set: patch },
+        { returnDocument: 'after', projection: { _id: 0 } }
+      );
+      return toPublicHostUser(updated ?? { ...existing, ...patch });
+    }
+  }
+
+  const created: HostUser = {
+    id: `huser-${crypto.randomUUID()}`,
+    name: cleanName,
+    email: cleanEmail,
+    googleSub: input.googleSub,
+    ...(input.avatarUrl ? { avatarUrl: input.avatarUrl } : {}),
+    authProvider: 'google',
+    createdAt: new Date().toISOString(),
+  };
+
+  try {
+    await col.insertOne({ ...created });
+  } catch (err: unknown) {
+    if (err instanceof Error && err.message.includes('email_1')) {
+      await col.dropIndex('email_1').catch(() => undefined);
+      await col.insertOne({ ...created });
+    } else {
+      throw err;
+    }
+  }
+  return toPublicHostUser(created);
 }
 
 export async function createKeyHostUser(input: {
@@ -993,7 +1433,7 @@ export async function findHostUserByKeyHash(keyHash: string): Promise<PublicHost
   return doc ? toPublicHostUser(doc) : null;
 }
 
-export async function getHostUserById(userId: string): Promise<PublicHostUser | null> {
+async function getHostUserById(userId: string): Promise<PublicHostUser | null> {
   const db = await readyDb();
   await ensureHostIndexes(db);
   const doc = await db
@@ -1060,12 +1500,41 @@ export async function deleteHostSession(sessionId: string): Promise<void> {
   await db.collection<HostSessionDoc>('host_sessions').deleteOne({ id: sessionId });
 }
 
+export async function countPendingHostingByUser(
+  userId: string,
+  paymentMethod?: 'Paystack' | 'Bank Transfer'
+): Promise<number> {
+  const db = await readyDb();
+  await ensureHostIndexes(db);
+  return db.collection<HostingRequest>('host_requests').countDocuments({
+    userId,
+    paymentStatus: 'pending',
+    hostingStatus: 'awaiting_payment',
+    ...(paymentMethod ? { paymentMethod } : {}),
+  });
+}
+
 export async function createHostingRequest(input: {
   user: PublicHostUser;
   projectName: string;
   notes?: string;
   includeRedirect?: boolean;
   redirectTargetUrl?: string;
+  engine?: HostEngine;
+  runtimeType?: HostRuntimeType;
+  stackType?: HostStackType;
+  egressMode?: HostEgressMode;
+  vpnCountry?: string;
+  domainMode?: HostDomainMode;
+  poolDomainId?: string;
+  customDomain?: string;
+  customDomainMethod?: CustomDomainSetupMethod;
+  customDomainCfAccountId?: string;
+  customDomainCfZoneId?: string;
+  customDomainVerified?: boolean;
+  customDomainNameservers?: string[];
+  customDomainVerifyToken?: string;
+  htaccessReport?: HostHtaccessReport;
   paymentMethod?: string;
   transferProof?: string;
   paymentReference: string;
@@ -1075,11 +1544,60 @@ export async function createHostingRequest(input: {
   const cfg = await getHostingConfig();
   const now = new Date().toISOString();
 
-  const baseAmount = Number(cfg.price) || 50000;
+  const engine: HostEngine = input.engine === 'onshore' ? 'onshore' : 'offshore';
+  const baseAmount =
+    engine === 'onshore'
+      ? Number(cfg.onshorePrice ?? 25000)
+      : Number(cfg.offshorePrice ?? cfg.price ?? 50000);
   const configuredRedirectFee = Number(cfg.redirectFee ?? 15000);
+  const configuredVpnFee = Number(cfg.vpnAddonFee ?? 20000);
   const redirectAddon = Boolean(input.includeRedirect);
   const redirectFee = redirectAddon ? Math.max(0, configuredRedirectFee) : 0;
-  const totalAmount = baseAmount + redirectFee;
+  const runtimeType: HostRuntimeType =
+    engine === 'offshore' && input.runtimeType === 'systemd' ? 'systemd' : 'docker';
+  const egressMode: HostEgressMode =
+    engine === 'offshore' && input.egressMode === 'vpn' && runtimeType === 'docker'
+      ? 'vpn'
+      : 'direct';
+  const vpnFee = egressMode === 'vpn' ? Math.max(0, configuredVpnFee) : 0;
+
+  const domainMode: HostDomainMode =
+    input.domainMode === 'pool_domain' || input.domainMode === 'custom_domain'
+      ? input.domainMode
+      : 'platform_subdomain';
+
+  let domainFee = 0;
+  let assignedHostname = '';
+  let poolDomainId: string | undefined;
+
+  if (domainMode === 'custom_domain') {
+    domainFee = Math.max(0, Number(cfg.customDomainFee ?? 5000));
+  } else if (domainMode === 'pool_domain' && input.poolDomainId?.trim()) {
+    const poolDoc = await db
+      .collection<HostPoolDomain>('host_domain_pool')
+      .findOne({ id: input.poolDomainId.trim(), status: 'active' });
+    if (poolDoc) {
+      poolDomainId = poolDoc.id;
+      domainFee = Math.max(0, Number(poolDoc.addonFee ?? cfg.exclusiveDomainFee ?? 15000));
+      const slug = input.projectName
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 32) || 'app';
+      assignedHostname =
+        poolDoc.mode === 'exclusive_apex' ? poolDoc.domain : `${slug}.${poolDoc.domain}`;
+    }
+  } else {
+    const base = (cfg.platformSubdomainBase || '0uth.com').trim().toLowerCase();
+    const slug = input.projectName
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 32) || 'app';
+    assignedHostname = `${slug}-${crypto.randomBytes(2).toString('hex')}.${base}`;
+  }
+
+  const totalAmount = baseAmount + redirectFee + vpnFee + domainFee;
 
   const req: HostingRequest = {
     id: `HOST-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
@@ -1096,6 +1614,37 @@ export async function createHostingRequest(input: {
     ...(redirectAddon && input.redirectTargetUrl?.trim()
       ? { redirectTargetUrl: input.redirectTargetUrl.trim().slice(0, 300) }
       : {}),
+    engine,
+    runtimeType,
+    ...(input.stackType ? { stackType: input.stackType } : {}),
+    egressMode,
+    ...(egressMode === 'vpn' && input.vpnCountry?.trim()
+      ? { vpnCountry: input.vpnCountry.trim().slice(0, 60), vpnFee }
+      : {}),
+    domainMode,
+    ...(poolDomainId ? { poolDomainId } : {}),
+    ...(assignedHostname ? { assignedHostname } : {}),
+    ...(domainFee > 0 ? { domainFee } : {}),
+    ...(input.customDomain?.trim()
+      ? { customDomain: input.customDomain.trim().toLowerCase().slice(0, 160) }
+      : {}),
+    ...(input.customDomainMethod ? { customDomainMethod: input.customDomainMethod } : {}),
+    ...(input.customDomainCfAccountId?.trim()
+      ? { customDomainCfAccountId: input.customDomainCfAccountId.trim().slice(0, 80) }
+      : {}),
+    ...(input.customDomainCfZoneId?.trim()
+      ? { customDomainCfZoneId: input.customDomainCfZoneId.trim().slice(0, 80) }
+      : {}),
+    ...(input.customDomainVerified !== undefined
+      ? { customDomainVerified: Boolean(input.customDomainVerified) }
+      : {}),
+    ...(Array.isArray(input.customDomainNameservers) && input.customDomainNameservers.length > 0
+      ? { customDomainNameservers: input.customDomainNameservers.slice(0, 4) }
+      : {}),
+    ...(input.customDomainVerifyToken?.trim()
+      ? { customDomainVerifyToken: input.customDomainVerifyToken.trim().slice(0, 80) }
+      : {}),
+    ...(input.htaccessReport ? { htaccessReport: input.htaccessReport } : {}),
     ...(input.paymentMethod ? { paymentMethod: input.paymentMethod.trim().slice(0, 60) } : {}),
     ...(input.transferProof ? { transferProof: input.transferProof.trim().slice(0, 200) } : {}),
     paymentStatus: 'pending',
@@ -1150,21 +1699,43 @@ export async function getHostingRequestByPaymentReference(
 }
 
 export async function markHostingPaidByReference(
-  reference: string
-): Promise<{ request: HostingRequest | null; newlyPaid: boolean }> {
+  reference: string,
+  paystackTransactionId?: string
+): Promise<{ request: HostingRequest | null; newlyPaid: boolean; error?: string }> {
   const db = await readyDb();
   await ensureHostIndexes(db);
   const col = db.collection<HostingRequest>('host_requests');
   const now = new Date().toISOString();
+  const cleanTxId = paystackTransactionId?.trim() || '';
+
+  // Block Paystack transaction ID replay across two different hosting slots
+  if (cleanTxId) {
+    const txConflict = await col.findOne(
+      { paystackTransactionId: cleanTxId, paymentReference: { $ne: reference } },
+      { projection: { id: 1 } }
+    );
+    if (txConflict) {
+      return {
+        request: null,
+        newlyPaid: false,
+        error: 'This Paystack transaction ID was already applied to another hosting request.',
+      };
+    }
+  }
 
   const updated = await col.findOneAndUpdate(
-    { paymentReference: reference, paymentStatus: { $ne: 'paid' } },
+    {
+      paymentReference: reference,
+      paymentMethod: 'Paystack',
+      paymentStatus: 'pending',
+    },
     {
       $set: {
         paymentStatus: 'paid',
         hostingStatus: 'awaiting_upload',
         paidAt: now,
         updatedAt: now,
+        ...(cleanTxId ? { paystackTransactionId: cleanTxId } : {}),
       },
     },
     { returnDocument: 'after', projection: { _id: 0 } }
@@ -1178,6 +1749,13 @@ export async function markHostingPaidByReference(
     { paymentReference: reference },
     { projection: { _id: 0 } }
   );
+  if (existing && existing.paymentMethod !== 'Paystack' && existing.paymentStatus !== 'paid') {
+    return {
+      request: null,
+      newlyPaid: false,
+      error: 'Hosting request was not created for Paystack checkout.',
+    };
+  }
   return { request: existing ?? null, newlyPaid: false };
 }
 
@@ -1242,7 +1820,12 @@ export async function attachHostingZipUpload(input: {
     typeof input.notes === 'string' ? input.notes.trim().slice(0, 1000) : existing.notes;
 
   const updated = await col.findOneAndUpdate(
-    { id: input.requestId, userId: input.userId },
+    {
+      id: input.requestId,
+      userId: input.userId,
+      paymentStatus: 'paid',
+      hostingStatus: { $ne: 'live' },
+    },
     {
       $set: {
         projectName: nextProjectName,
@@ -1259,7 +1842,8 @@ export async function attachHostingZipUpload(input: {
   );
 
   if (!updated) {
-    return { error: 'Could not update hosting request.' };
+    await bucket.delete(new ObjectId(uploadId)).catch(() => undefined);
+    return { error: 'Hosting slot is no longer eligible for ZIP upload.' };
   }
 
   return { request: updated };
@@ -1441,6 +2025,18 @@ export async function finalizeHostingZipChunks(input: {
     uploadStream.end();
     const gridFsId = await uploadDone;
 
+    // Re-read assembled ZIP from GridFS and run full Zip-Slip / Symlink / Zip-Bomb validation
+    const assembled = await readHostingZipBuffer(gridFsId);
+    if (!assembled) {
+      await bucket.delete(new ObjectId(gridFsId)).catch(() => undefined);
+      return { error: 'Could not verify assembled ZIP archive.' };
+    }
+    const secCheck = validateZipSecurity(assembled);
+    if (!secCheck.ok) {
+      await bucket.delete(new ObjectId(gridFsId)).catch(() => undefined);
+      return { error: secCheck.error || 'ZIP archive failed security validation.' };
+    }
+
     if (existing.zipFileId) {
       try {
         await bucket.delete(new ObjectId(existing.zipFileId));
@@ -1455,7 +2051,12 @@ export async function finalizeHostingZipChunks(input: {
       typeof input.notes === 'string' ? input.notes.trim().slice(0, 1000) : existing.notes;
 
     const updated = await col.findOneAndUpdate(
-      { id: input.requestId, userId: input.userId },
+      {
+        id: input.requestId,
+        userId: input.userId,
+        paymentStatus: 'paid',
+        hostingStatus: { $ne: 'live' },
+      },
       {
         $set: {
           projectName: nextProjectName,
@@ -1472,7 +2073,8 @@ export async function finalizeHostingZipChunks(input: {
     );
 
     if (!updated) {
-      return { error: 'Could not update hosting request.' };
+      await bucket.delete(new ObjectId(gridFsId)).catch(() => undefined);
+      return { error: 'Hosting slot is no longer eligible for ZIP upload.' };
     }
     return { request: updated };
   } finally {
@@ -1502,30 +2104,6 @@ export async function openHostingZipDownloadStream(
   };
 }
 
-export async function getHostingZipDownload(
-  requestId: string
-): Promise<{ fileName: string; buffer: Buffer } | null> {
-  const db = await readyDb();
-  const reqDoc = await getHostingRequestById(requestId);
-  if (!reqDoc?.zipFileId) return null;
-
-  const bucket = new GridFSBucket(db, { bucketName: 'host_zips' });
-  const fileObjectId = new ObjectId(reqDoc.zipFileId);
-
-  const chunks: Buffer[] = [];
-  await new Promise<void>((resolve, reject) => {
-    const stream = bucket.openDownloadStream(fileObjectId);
-    stream.on('data', (chunk: Buffer) => chunks.push(chunk));
-    stream.on('error', reject);
-    stream.on('end', () => resolve());
-  });
-
-  return {
-    fileName: reqDoc.zipFileName || `${reqDoc.id}.zip`,
-    buffer: Buffer.concat(chunks),
-  };
-}
-
 export async function updateHostingRequestAdmin(
   requestId: string,
   updates: {
@@ -1533,6 +2111,9 @@ export async function updateHostingRequestAdmin(
     paymentStatus?: PaymentStatus;
     liveUrl?: string;
     adminNotes?: string;
+    linkedProjectId?: string;
+    buildPlan?: HostBuildPlan;
+    deploymentError?: string;
   }
 ): Promise<HostingRequest | null> {
   const db = await readyDb();
@@ -1567,6 +2148,15 @@ export async function updateHostingRequestAdmin(
   if (typeof updates.adminNotes === 'string') {
     patch.adminNotes = updates.adminNotes.trim().slice(0, 1000);
   }
+  if (typeof updates.linkedProjectId === 'string') {
+    patch.linkedProjectId = updates.linkedProjectId.trim().slice(0, 80);
+  }
+  if (updates.buildPlan) {
+    patch.buildPlan = updates.buildPlan;
+  }
+  if (typeof updates.deploymentError === 'string') {
+    patch.deploymentError = updates.deploymentError.slice(0, 600);
+  }
 
   const updated = await col.findOneAndUpdate(
     { id: requestId },
@@ -1593,4 +2183,993 @@ export async function deleteHostingRequest(requestId: string): Promise<boolean> 
 
   const res = await db.collection<HostingRequest>('host_requests').deleteOne({ id: requestId });
   return res.deletedCount > 0;
+}
+
+// ============================================================================
+// Ubuntu Multi-Project Hosting Control Plane (Projects, VPN, Domains, Audit)
+// ============================================================================
+
+async function ensureHostControlIndexes(db: Db) {
+  if (!globalThis.__ishHostControlIndexPromise) {
+    globalThis.__ishHostControlIndexPromise = Promise.all([
+      db.collection('host_projects').createIndex({ id: 1 }, { unique: true }),
+      db.collection('host_projects').createIndex({ slug: 1 }, { unique: true }),
+      db.collection('host_projects').createIndex({ internalPort: 1 }),
+      db.collection('host_vpn_profiles').createIndex({ id: 1 }, { unique: true }),
+      db.collection('host_vpn_profiles').createIndex({ name: 1 }, { unique: true }),
+      db.collection('host_domain_routes').createIndex({ id: 1 }, { unique: true }),
+      db.collection('host_domain_routes').createIndex({ hostname: 1 }, { unique: true }),
+      db.collection('host_audit_events').createIndex({ timestamp: -1 }),
+    ])
+      .then(() => undefined)
+      .catch(err => {
+        globalThis.__ishHostControlIndexPromise = undefined;
+        throw err;
+      });
+  }
+  await globalThis.__ishHostControlIndexPromise;
+}
+
+export async function listHostedProjects(): Promise<HostedProject[]> {
+  const db = await readyDb();
+  await ensureHostControlIndexes(db);
+  return db
+    .collection<HostedProject>('host_projects')
+    .find({}, { projection: { _id: 0 } })
+    .sort({ protectedService: -1, createdAt: -1 })
+    .toArray();
+}
+
+export async function getHostedProjectById(id: string): Promise<HostedProject | null> {
+  const db = await readyDb();
+  await ensureHostControlIndexes(db);
+  const doc = await db
+    .collection<HostedProject>('host_projects')
+    .findOne({ id }, { projection: { _id: 0 } });
+  return doc ?? null;
+}
+
+export async function createHostedProject(input: {
+  name: string;
+  slug: string;
+  runtimeType: HostRuntimeType;
+  stackType?: HostStackType;
+  sourcePath?: string;
+  image?: string;
+  containerName?: string;
+  systemdUnit?: string;
+  internalPort: number;
+  bindAddress?: string;
+  publicHostname?: string;
+  egressMode: HostEgressMode;
+  vpnProfile?: string;
+  protectedService?: boolean;
+  ownerNote?: string;
+  linkedRequestId?: string;
+}): Promise<{ project?: HostedProject; error?: string }> {
+  const db = await readyDb();
+  await ensureHostControlIndexes(db);
+  const col = db.collection<HostedProject>('host_projects');
+  const cleanSlug = input.slug.trim().toLowerCase();
+
+  const isKnownProtected =
+    Boolean(input.protectedService) ||
+    isProtectedWorkload(cleanSlug) ||
+    isProtectedWorkload(input.containerName) ||
+    isProtectedWorkload(input.systemdUnit);
+
+  const reservedCheck = isReservedHostPort(input.internalPort);
+  if (reservedCheck.reserved && !isKnownProtected) {
+    return {
+      error: `Port ${input.internalPort} is reserved for existing service (${reservedCheck.service}). Choose a free port.`,
+    };
+  }
+
+  const [existingSlug, existingPort] = await Promise.all([
+    col.findOne({ slug: cleanSlug }, { projection: { id: 1 } }),
+    col.findOne({ internalPort: input.internalPort }, { projection: { name: 1 } }),
+  ]);
+
+  if (existingSlug) {
+    return { error: `A hosted project with slug "${cleanSlug}" already exists.` };
+  }
+  if (existingPort) {
+    return {
+      error: `Port ${input.internalPort} is already allocated to "${existingPort.name}".`,
+    };
+  }
+
+  // Host/systemd projects cannot silently attach to Docker VPN container namespaces
+  const egressMode: HostEgressMode =
+    input.egressMode === 'vpn' && input.runtimeType === 'docker' ? 'vpn' : 'direct';
+
+  const now = new Date().toISOString();
+  const project: HostedProject = {
+    id: `hproj-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+    name: input.name.trim().slice(0, 100),
+    slug: cleanSlug,
+    runtimeType: input.runtimeType,
+    ...(input.stackType ? { stackType: input.stackType } : {}),
+    ...(input.sourcePath?.trim() ? { sourcePath: input.sourcePath.trim().slice(0, 240) } : {}),
+    ...(input.image?.trim() ? { image: input.image.trim().slice(0, 160) } : {}),
+    ...(input.containerName?.trim()
+      ? { containerName: input.containerName.trim().slice(0, 80) }
+      : input.runtimeType === 'docker'
+        ? { containerName: cleanSlug }
+        : {}),
+    ...(input.systemdUnit?.trim()
+      ? { systemdUnit: input.systemdUnit.trim().slice(0, 80) }
+      : input.runtimeType === 'systemd'
+        ? { systemdUnit: `${cleanSlug}.service` }
+        : {}),
+    internalPort: input.internalPort,
+    bindAddress: input.bindAddress?.trim() || '127.0.0.1',
+    ...(input.publicHostname?.trim()
+      ? { publicHostname: input.publicHostname.trim().toLowerCase().slice(0, 160) }
+      : {}),
+    egressMode,
+    ...(egressMode === 'vpn' && input.vpnProfile?.trim()
+      ? { vpnProfile: input.vpnProfile.trim().toLowerCase().slice(0, 40) }
+      : {}),
+    protectedService: isKnownProtected,
+    status: 'unknown',
+    ...(input.ownerNote?.trim() ? { ownerNote: input.ownerNote.trim().slice(0, 500) } : {}),
+    ...(input.linkedRequestId?.trim() ? { linkedRequestId: input.linkedRequestId.trim() } : {}),
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  await col.insertOne({ ...project });
+  if (project.linkedRequestId) {
+    await updateHostingRequestAdmin(project.linkedRequestId, { linkedProjectId: project.id }).catch(
+      () => undefined
+    );
+  }
+  return { project };
+}
+
+export async function updateHostedProject(
+  id: string,
+  updates: Partial<
+    Pick<
+      HostedProject,
+      | 'name'
+      | 'sourcePath'
+      | 'image'
+      | 'containerName'
+      | 'systemdUnit'
+      | 'internalPort'
+      | 'bindAddress'
+      | 'publicHostname'
+      | 'egressMode'
+      | 'vpnProfile'
+      | 'status'
+      | 'ownerNote'
+    >
+  >
+): Promise<{ project?: HostedProject; error?: string }> {
+  const db = await readyDb();
+  await ensureHostControlIndexes(db);
+  const col = db.collection<HostedProject>('host_projects');
+  const existing = await col.findOne({ id }, { projection: { _id: 0 } });
+  if (!existing) return { error: 'Project not found.' };
+
+  if (updates.internalPort !== undefined && updates.internalPort !== existing.internalPort) {
+    const reserved = isReservedHostPort(updates.internalPort);
+    if (reserved.reserved && !existing.protectedService) {
+      return {
+        error: `Port ${updates.internalPort} is reserved for ${reserved.service}.`,
+      };
+    }
+    const collision = await col.findOne(
+      { internalPort: updates.internalPort, id: { $ne: id } },
+      { projection: { name: 1 } }
+    );
+    if (collision) {
+      return { error: `Port ${updates.internalPort} is already allocated to "${collision.name}".` };
+    }
+  }
+
+  const patch: Partial<HostedProject> = {
+    ...updates,
+    updatedAt: new Date().toISOString(),
+  };
+
+  const updated = await col.findOneAndUpdate(
+    { id },
+    { $set: patch },
+    { returnDocument: 'after', projection: { _id: 0 } }
+  );
+  return updated ? { project: updated } : { error: 'Could not update project.' };
+}
+
+export async function deleteHostedProject(
+  id: string,
+  confirmProtected = false
+): Promise<{ ok: boolean; error?: string }> {
+  const db = await readyDb();
+  await ensureHostControlIndexes(db);
+  const col = db.collection<HostedProject>('host_projects');
+  const existing = await col.findOne({ id }, { projection: { _id: 0 } });
+  if (!existing) return { ok: false, error: 'Project not found.' };
+
+  if (existing.protectedService && !confirmProtected) {
+    return {
+      ok: false,
+      error: `"${existing.name}" is marked as a protected server workload. Explicit confirmation is required to remove it from the registry.`,
+    };
+  }
+
+  const res = await col.deleteOne({ id });
+  return { ok: res.deletedCount > 0 };
+}
+
+export async function listVpnProfiles(): Promise<VpnProfileRecord[]> {
+  const db = await readyDb();
+  await ensureHostControlIndexes(db);
+  return db
+    .collection<VpnProfileRecord>('host_vpn_profiles')
+    .find({}, { projection: { _id: 0 } })
+    .sort({ protectedProfile: -1, name: 1 })
+    .toArray();
+}
+
+export async function upsertVpnProfile(input: {
+  name: string;
+  region: string;
+  image?: string;
+  status?: VpnProfileStatus;
+  lastKnownExitIp?: string;
+  protectedProfile?: boolean;
+}): Promise<VpnProfileRecord> {
+  const db = await readyDb();
+  await ensureHostControlIndexes(db);
+  const col = db.collection<VpnProfileRecord>('host_vpn_profiles');
+  const cleanName = input.name.trim().toLowerCase();
+  const now = new Date().toISOString();
+  const isProtected = Boolean(input.protectedProfile) || cleanName === 'italy';
+
+  const existing = await col.findOne({ name: cleanName }, { projection: { _id: 0 } });
+  if (existing) {
+    const patch: Partial<VpnProfileRecord> = {
+      region: input.region.trim().toLowerCase() || existing.region,
+      ...(input.image ? { image: input.image } : {}),
+      ...(input.status ? { status: input.status } : {}),
+      ...(input.lastKnownExitIp !== undefined ? { lastKnownExitIp: input.lastKnownExitIp } : {}),
+      protectedProfile: isProtected || existing.protectedProfile,
+      lastCheckedAt: now,
+      updatedAt: now,
+    };
+    const updated = await col.findOneAndUpdate(
+      { name: cleanName },
+      { $set: patch },
+      { returnDocument: 'after', projection: { _id: 0 } }
+    );
+    return updated ?? { ...existing, ...patch };
+  }
+
+  const created: VpnProfileRecord = {
+    id: `vpn-${cleanName}`,
+    name: cleanName,
+    containerName: `expressvpn-${cleanName}`,
+    image: input.image || 'expressvpn-italy:14.3.1',
+    region: input.region.trim().toLowerCase(),
+    protectedProfile: isProtected,
+    status: input.status || 'unknown',
+    ...(input.lastKnownExitIp ? { lastKnownExitIp: input.lastKnownExitIp } : {}),
+    lastCheckedAt: now,
+    createdAt: now,
+    updatedAt: now,
+  };
+  await col.insertOne({ ...created });
+  return created;
+}
+
+export async function deleteVpnProfileRecord(
+  name: string
+): Promise<{ ok: boolean; error?: string; dependentProjects?: string[] }> {
+  const db = await readyDb();
+  await ensureHostControlIndexes(db);
+  const cleanName = name.trim().toLowerCase();
+
+  if (cleanName === 'italy' || isProtectedWorkload(cleanName)) {
+    return {
+      ok: false,
+      error:
+        'Profile "italy" (expressvpn-italy) is protected because Mailbox Scanner depends on its network namespace.',
+    };
+  }
+
+  const dependents = await db
+    .collection<HostedProject>('host_projects')
+    .find({ egressMode: 'vpn', vpnProfile: cleanName }, { projection: { name: 1 } })
+    .toArray();
+
+  if (dependents.length > 0) {
+    const names = dependents.map(d => d.name);
+    return {
+      ok: false,
+      error: `Cannot delete VPN profile "${cleanName}" while dependent projects use it: ${names.join(', ')}. Migrate or stop those projects first.`,
+      dependentProjects: names,
+    };
+  }
+
+  await db.collection<VpnProfileRecord>('host_vpn_profiles').deleteOne({ name: cleanName });
+  return { ok: true };
+}
+
+export async function listDomainRoutes(): Promise<DomainRouteRecord[]> {
+  const db = await readyDb();
+  await ensureHostControlIndexes(db);
+  return db
+    .collection<DomainRouteRecord>('host_domain_routes')
+    .find({}, { projection: { _id: 0 } })
+    .sort({ createdAt: -1 })
+    .toArray();
+}
+
+export async function createDomainRoute(input: {
+  projectId?: string;
+  hostname: string;
+  internalPort: number;
+  notes?: string;
+}): Promise<{ route?: DomainRouteRecord; error?: string }> {
+  const db = await readyDb();
+  await ensureHostControlIndexes(db);
+  const col = db.collection<DomainRouteRecord>('host_domain_routes');
+  const cleanHost = input.hostname.trim().toLowerCase();
+
+  if (cleanHost === 's.0uth.com') {
+    return {
+      error: 'Hostname "s.0uth.com" is already bound to the preserved Mailbox Scanner route.',
+    };
+  }
+
+  const existing = await col.findOne({ hostname: cleanHost }, { projection: { id: 1 } });
+  if (existing) {
+    return { error: `Domain route for "${cleanHost}" already exists.` };
+  }
+
+  const now = new Date().toISOString();
+  const route: DomainRouteRecord = {
+    id: `dom-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+    ...(input.projectId?.trim() ? { projectId: input.projectId.trim() } : {}),
+    hostname: cleanHost,
+    localOrigin: `http://127.0.0.1:${input.internalPort}`,
+    internalPort: input.internalPort,
+    routeStatus: 'planned',
+    ...(input.notes?.trim() ? { notes: input.notes.trim().slice(0, 300) } : {}),
+    createdAt: now,
+    updatedAt: now,
+  };
+  await col.insertOne({ ...route });
+  return { route };
+}
+
+export async function updateDomainRouteStatus(
+  id: string,
+  updates: { routeStatus?: DomainRouteStatus; lastHttpStatus?: number; notes?: string }
+): Promise<DomainRouteRecord | null> {
+  const db = await readyDb();
+  await ensureHostControlIndexes(db);
+  const now = new Date().toISOString();
+  const patch: Partial<DomainRouteRecord> = {
+    ...(updates.routeStatus ? { routeStatus: updates.routeStatus } : {}),
+    ...(updates.lastHttpStatus !== undefined ? { lastHttpStatus: updates.lastHttpStatus } : {}),
+    ...(updates.notes !== undefined ? { notes: updates.notes.trim().slice(0, 300) } : {}),
+    lastCheckedAt: now,
+    updatedAt: now,
+  };
+  const updated = await db
+    .collection<DomainRouteRecord>('host_domain_routes')
+    .findOneAndUpdate({ id }, { $set: patch }, { returnDocument: 'after', projection: { _id: 0 } });
+  return updated ?? null;
+}
+
+export async function deleteDomainRoute(id: string): Promise<boolean> {
+  const db = await readyDb();
+  await ensureHostControlIndexes(db);
+  const res = await db.collection<DomainRouteRecord>('host_domain_routes').deleteOne({ id });
+  return res.deletedCount > 0;
+}
+
+export async function appendHostAuditEvent(input: {
+  actor?: string;
+  action: string;
+  targetType: HostAuditEvent['targetType'];
+  targetId: string;
+  result: HostAuditEvent['result'];
+  summary: string;
+}): Promise<HostAuditEvent> {
+  const db = await readyDb();
+  await ensureHostControlIndexes(db);
+  const event: HostAuditEvent = {
+    id: `haud-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+    actor: (input.actor || 'admin').slice(0, 60),
+    action: input.action.slice(0, 80),
+    targetType: input.targetType,
+    targetId: input.targetId.slice(0, 120),
+    result: input.result,
+    summary: input.summary.slice(0, 400),
+    timestamp: new Date().toISOString(),
+  };
+  await db.collection<HostAuditEvent>('host_audit_events').insertOne({ ...event });
+  return event;
+}
+
+export async function listHostAuditEvents(limit = 60): Promise<HostAuditEvent[]> {
+  const db = await readyDb();
+  await ensureHostControlIndexes(db);
+  return db
+    .collection<HostAuditEvent>('host_audit_events')
+    .find({}, { projection: { _id: 0 } })
+    .sort({ timestamp: -1 })
+    .limit(Math.max(1, Math.min(200, limit)))
+    .toArray();
+}
+
+export async function listHostPoolDomains(activeOnly = false): Promise<HostPoolDomain[]> {
+  const db = await readyDb();
+  const filter = activeOnly ? { status: 'active' as HostPoolDomainStatus } : {};
+  return db
+    .collection<HostPoolDomain>('host_domain_pool')
+    .find(filter, { projection: { _id: 0 } })
+    .sort({ createdAt: -1 })
+    .toArray();
+}
+
+export async function updateHostPoolDomainHealth(input: {
+  id: string;
+  status: HostPoolDomainStatus;
+  dnsResolved: boolean;
+  httpStatus?: number;
+  lastHealthError?: string;
+  consecutiveFailures: number;
+  lastCheckedAt: string;
+}): Promise<{ domain?: HostPoolDomain; flippedInactive: boolean; notifiedUsers: number }> {
+  const db = await readyDb();
+  const col = db.collection<HostPoolDomain>('host_domain_pool');
+  const existing = await col.findOne({ id: input.id }, { projection: { _id: 0 } });
+  if (!existing) return { flippedInactive: false, notifiedUsers: 0 };
+
+  const wasActive = existing.status === 'active' || existing.status === 'expiring_soon';
+  const nowInactive =
+    input.status === 'inactive' || input.status === 'expired' || input.status === 'retired';
+  const flippedInactive = wasActive && nowInactive;
+
+  const updated: HostPoolDomain = {
+    ...existing,
+    status: input.status,
+    dnsResolved: input.dnsResolved,
+    ...(input.httpStatus !== undefined ? { httpStatus: input.httpStatus } : {}),
+    lastHealthError: input.lastHealthError || '',
+    consecutiveFailures: input.consecutiveFailures,
+    lastCheckedAt: input.lastCheckedAt,
+    updatedAt: input.lastCheckedAt,
+  };
+
+  await col.updateOne({ id: input.id }, { $set: updated });
+
+  let notifiedUsers = 0;
+  if (flippedInactive) {
+    notifiedUsers = await notifyUsersForPoolDomainChange(updated);
+  }
+  return { domain: updated, flippedInactive, notifiedUsers };
+}
+
+export async function readHostingZipBuffer(zipFileId: string): Promise<Buffer | null> {
+  const opened = await openHostingZipDownloadStream(zipFileId);
+  if (!opened) return null;
+  const chunks: Buffer[] = [];
+  for await (const chunk of opened.stream) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks);
+}
+
+export async function upsertHostPoolDomain(input: {
+  id?: string;
+  domain: string;
+  cloudflareZoneId?: string;
+  cloudflareAccountId?: string;
+  autoRouted?: boolean;
+  mode: HostPoolDomainMode;
+  status: HostPoolDomainStatus;
+  expiresAt?: string;
+  addonFee: number;
+  replacementDomain?: string;
+  notes?: string;
+}): Promise<{ domain: HostPoolDomain; notifiedUsers: number }> {
+  const db = await readyDb();
+  const now = new Date().toISOString();
+  const cleanDomain = input.domain.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0];
+  const id = input.id?.trim() || `hdom-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+
+  const existing = await db
+    .collection<HostPoolDomain>('host_domain_pool')
+    .findOne({ $or: [{ id }, { domain: cleanDomain }] }, { projection: { _id: 0 } });
+
+  const finalId = existing?.id || id;
+
+  const doc: HostPoolDomain = {
+    ...(existing || {}),
+    id: finalId,
+    domain: cleanDomain,
+    ...(input.cloudflareZoneId?.trim() ? { cloudflareZoneId: input.cloudflareZoneId.trim() } : {}),
+    ...(input.cloudflareAccountId?.trim()
+      ? { cloudflareAccountId: input.cloudflareAccountId.trim() }
+      : {}),
+    ...(input.autoRouted !== undefined ? { autoRouted: Boolean(input.autoRouted) } : {}),
+    mode: input.mode === 'exclusive_apex' ? 'exclusive_apex' : 'shared_subdomains',
+    status: input.status || 'active',
+    ...(input.expiresAt?.trim() ? { expiresAt: input.expiresAt.trim() } : {}),
+    addonFee: Math.max(0, Number(input.addonFee) || 0),
+    ...(input.replacementDomain?.trim()
+      ? { replacementDomain: input.replacementDomain.trim().toLowerCase() }
+      : {}),
+    ...(input.notes?.trim() ? { notes: input.notes.trim().slice(0, 300) } : {}),
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  };
+
+  await db
+    .collection<HostPoolDomain>('host_domain_pool')
+    .updateOne({ id: finalId }, { $set: doc }, { upsert: true });
+
+  let notifiedUsers = 0;
+  if (
+    existing &&
+    (doc.status !== existing.status || doc.replacementDomain !== existing.replacementDomain) &&
+    (doc.status === 'expiring_soon' ||
+      doc.status === 'inactive' ||
+      doc.status === 'expired' ||
+      doc.status === 'retired')
+  ) {
+    notifiedUsers = await notifyUsersForPoolDomainChange(doc);
+  }
+
+  return { domain: doc, notifiedUsers };
+}
+
+export async function deleteHostPoolDomain(id: string): Promise<{ ok: boolean }> {
+  const db = await readyDb();
+  await db.collection<HostPoolDomain>('host_domain_pool').deleteOne({ id: id.trim() });
+  return { ok: true };
+}
+
+export async function notifyUsersForPoolDomainChange(domainDoc: HostPoolDomain): Promise<number> {
+  const db = await readyDb();
+  const affected = await db
+    .collection<HostingRequest>('host_requests')
+    .find(
+      { poolDomainId: domainDoc.id, paymentStatus: 'paid' },
+      { projection: { userId: 1, projectName: 1, assignedHostname: 1 } }
+    )
+    .toArray();
+
+  const seenUsers = new Set<string>();
+  const now = new Date().toISOString();
+  const notifications: HostUserNotification[] = [];
+
+  for (const req of affected) {
+    if (!req.userId || seenUsers.has(req.userId)) continue;
+    seenUsers.add(req.userId);
+    const kind: HostUserNotification['kind'] = domainDoc.replacementDomain
+      ? 'domain_replaced'
+      : domainDoc.status === 'expiring_soon'
+        ? 'domain_expiring'
+        : 'domain_retired';
+
+    const title =
+      kind === 'domain_replaced'
+        ? `Domain Replaced: ${domainDoc.domain} → ${domainDoc.replacementDomain}`
+        : kind === 'domain_expiring'
+          ? `Domain Expiring Soon: ${domainDoc.domain}`
+          : `Domain Retired: ${domainDoc.domain}`;
+
+    const message = domainDoc.replacementDomain
+      ? `Your hosted project "${req.projectName}" on ${domainDoc.domain} is being migrated to ${domainDoc.replacementDomain}.`
+      : `The pool domain ${domainDoc.domain} used by "${req.projectName}" is marked as ${domainDoc.status.replace('_', ' ')}. Please update or switch domains in your Host panel.`;
+
+    notifications.push({
+      id: `hnot-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+      userId: req.userId,
+      title,
+      message,
+      kind,
+      read: false,
+      relatedDomain: domainDoc.domain,
+      ...(domainDoc.replacementDomain ? { replacementDomain: domainDoc.replacementDomain } : {}),
+      createdAt: now,
+    });
+  }
+
+  if (notifications.length > 0) {
+    await db.collection<HostUserNotification>('host_user_notifications').insertMany(notifications);
+  }
+  return notifications.length;
+}
+
+export async function listHostUserNotifications(userId: string): Promise<HostUserNotification[]> {
+  const db = await readyDb();
+  return db
+    .collection<HostUserNotification>('host_user_notifications')
+    .find({ userId }, { projection: { _id: 0 } })
+    .sort({ createdAt: -1 })
+    .limit(20)
+    .toArray();
+}
+
+export async function markHostUserNotificationsRead(userId: string): Promise<void> {
+  const db = await readyDb();
+  await db
+    .collection<HostUserNotification>('host_user_notifications')
+    .updateMany({ userId, read: false }, { $set: { read: true } });
+}
+
+function toPublicCloudflareAccount(doc: CloudflareAccountRecord): PublicCloudflareAccount {
+  const { encryptedToken: _omit, ...pub } = doc;
+  void _omit;
+  return pub;
+}
+
+export async function listCloudflareAccounts(): Promise<PublicCloudflareAccount[]> {
+  const db = await readyDb();
+  const docs = await db
+    .collection<CloudflareAccountRecord>('host_cloudflare_accounts')
+    .find({}, { projection: { _id: 0 } })
+    .sort({ createdAt: -1 })
+    .toArray();
+  return docs.map(toPublicCloudflareAccount);
+}
+
+export async function getCloudflareAccountSecretById(
+  id: string
+): Promise<CloudflareAccountRecord | null> {
+  const db = await readyDb();
+  return db
+    .collection<CloudflareAccountRecord>('host_cloudflare_accounts')
+    .findOne({ id: id.trim() }, { projection: { _id: 0 } });
+}
+
+export async function upsertCloudflareAccount(input: {
+  id?: string;
+  label: string;
+  cfAccountId: string;
+  cfAccountName: string;
+  encryptedToken: string;
+  tokenHint: string;
+  tunnelId?: string;
+  tunnelName?: string;
+  isPrimaryHostTunnel?: boolean;
+  connectorContainer?: string;
+  zonesCount?: number;
+  excludedDomains?: string[];
+}): Promise<PublicCloudflareAccount> {
+  const db = await readyDb();
+  const now = new Date().toISOString();
+  const col = db.collection<CloudflareAccountRecord>('host_cloudflare_accounts');
+  const existing = await col.findOne(
+    input.id ? { id: input.id.trim() } : { cfAccountId: input.cfAccountId.trim() },
+    { projection: { _id: 0 } }
+  );
+
+  const id = existing?.id || `cfacct-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const cleanExcluded = Array.isArray(input.excludedDomains)
+    ? Array.from(new Set(input.excludedDomains.map(d => d.trim().toLowerCase()).filter(Boolean)))
+    : existing?.excludedDomains || [];
+
+  const doc: CloudflareAccountRecord = {
+    ...(existing || {}),
+    id,
+    label: input.label.trim().slice(0, 80) || input.cfAccountName || 'Cloudflare Account',
+    cfAccountId: input.cfAccountId.trim(),
+    cfAccountName: input.cfAccountName.trim().slice(0, 120),
+    encryptedToken: input.encryptedToken,
+    tokenHint: input.tokenHint,
+    ...(input.tunnelId?.trim() ? { tunnelId: input.tunnelId.trim() } : {}),
+    ...(input.tunnelName?.trim() ? { tunnelName: input.tunnelName.trim() } : {}),
+    ...(input.isPrimaryHostTunnel !== undefined
+      ? { isPrimaryHostTunnel: Boolean(input.isPrimaryHostTunnel) }
+      : {}),
+    ...(input.connectorContainer?.trim()
+      ? { connectorContainer: input.connectorContainer.trim() }
+      : {}),
+    ...(input.zonesCount !== undefined ? { zonesCount: input.zonesCount } : {}),
+    excludedDomains: cleanExcluded,
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  };
+
+  await col.updateOne({ id }, { $set: doc }, { upsert: true });
+  return toPublicCloudflareAccount(doc);
+}
+
+export async function setCloudflareExcludedDomain(
+  accountId: string,
+  domain: string,
+  exclude: boolean
+): Promise<{ account: PublicCloudflareAccount | null; removedFromPool: boolean }> {
+  const db = await readyDb();
+  const cleanDomain = domain.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  const col = db.collection<CloudflareAccountRecord>('host_cloudflare_accounts');
+  const now = new Date().toISOString();
+
+  const updateOp = exclude
+    ? { $addToSet: { excludedDomains: cleanDomain }, $set: { updatedAt: now } }
+    : { $pull: { excludedDomains: cleanDomain }, $set: { updatedAt: now } };
+
+  const updated = await col.findOneAndUpdate(
+    { id: accountId.trim() },
+    updateOp,
+    { returnDocument: 'after', projection: { _id: 0 } }
+  );
+
+  let removedFromPool = false;
+  if (exclude && cleanDomain) {
+    const del = await db
+      .collection<HostPoolDomain>('host_domain_pool')
+      .deleteOne({ domain: cleanDomain });
+    removedFromPool = del.deletedCount > 0;
+  }
+
+  return {
+    account: updated ? toPublicCloudflareAccount(updated) : null,
+    removedFromPool,
+  };
+}
+
+export async function deleteCloudflareAccount(id: string): Promise<{ ok: boolean }> {
+  const db = await readyDb();
+  await db.collection<CloudflareAccountRecord>('host_cloudflare_accounts').deleteOne({ id: id.trim() });
+  return { ok: true };
+}
+
+function toPublicUserCloudflareAccount(
+  doc: UserCloudflareAccountRecord
+): PublicUserCloudflareAccount {
+  const { encryptedToken: _omit, ...pub } = doc;
+  void _omit;
+  return pub;
+}
+
+export async function listUserCloudflareAccounts(
+  userId: string
+): Promise<PublicUserCloudflareAccount[]> {
+  const db = await readyDb();
+  const docs = await db
+    .collection<UserCloudflareAccountRecord>('host_user_cloudflare')
+    .find({ userId: userId.trim() }, { projection: { _id: 0 } })
+    .sort({ createdAt: -1 })
+    .toArray();
+  return docs.map(toPublicUserCloudflareAccount);
+}
+
+export async function getUserCloudflareAccountSecret(
+  userId: string,
+  accountId: string
+): Promise<UserCloudflareAccountRecord | null> {
+  const db = await readyDb();
+  return db
+    .collection<UserCloudflareAccountRecord>('host_user_cloudflare')
+    .findOne({ id: accountId.trim(), userId: userId.trim() }, { projection: { _id: 0 } });
+}
+
+export async function upsertUserCloudflareAccount(input: {
+  id?: string;
+  userId: string;
+  label: string;
+  cfAccountId: string;
+  cfAccountName: string;
+  encryptedToken: string;
+  tokenHint: string;
+  tunnelId?: string;
+  tunnelName?: string;
+  connectorContainer?: string;
+  zonesCount?: number;
+}): Promise<PublicUserCloudflareAccount> {
+  const db = await readyDb();
+  const now = new Date().toISOString();
+  const col = db.collection<UserCloudflareAccountRecord>('host_user_cloudflare');
+  const existing = await col.findOne(
+    input.id
+      ? { id: input.id.trim(), userId: input.userId.trim() }
+      : { userId: input.userId.trim(), cfAccountId: input.cfAccountId.trim() },
+    { projection: { _id: 0 } }
+  );
+
+  const id = existing?.id || `ucf-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const doc: UserCloudflareAccountRecord = {
+    ...(existing || {}),
+    id,
+    userId: input.userId.trim(),
+    label: input.label.trim().slice(0, 80) || input.cfAccountName || 'My Cloudflare',
+    cfAccountId: input.cfAccountId.trim(),
+    cfAccountName: input.cfAccountName.trim().slice(0, 120),
+    encryptedToken: input.encryptedToken,
+    tokenHint: input.tokenHint,
+    ...(input.tunnelId?.trim() ? { tunnelId: input.tunnelId.trim() } : {}),
+    ...(input.tunnelName?.trim() ? { tunnelName: input.tunnelName.trim() } : {}),
+    ...(input.connectorContainer?.trim()
+      ? { connectorContainer: input.connectorContainer.trim() }
+      : {}),
+    ...(input.zonesCount !== undefined ? { zonesCount: input.zonesCount } : {}),
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  };
+
+  await col.updateOne({ id, userId: doc.userId }, { $set: doc }, { upsert: true });
+  return toPublicUserCloudflareAccount(doc);
+}
+
+export async function deleteUserCloudflareAccount(
+  userId: string,
+  accountId: string
+): Promise<{ ok: boolean }> {
+  const db = await readyDb();
+  await db
+    .collection<UserCloudflareAccountRecord>('host_user_cloudflare')
+    .deleteOne({ id: accountId.trim(), userId: userId.trim() });
+  return { ok: true };
+}
+
+export async function listUserCustomDomains(userId: string): Promise<UserCustomDomainRecord[]> {
+  const db = await readyDb();
+  return db
+    .collection<UserCustomDomainRecord>('host_user_custom_domains')
+    .find({ userId: userId.trim() }, { projection: { _id: 0 } })
+    .sort({ verified: -1, updatedAt: -1 })
+    .toArray();
+}
+
+export async function upsertUserCustomDomain(input: {
+  userId: string;
+  domain: string;
+  method: CustomDomainSetupMethod;
+  cfAccountId?: string;
+  cfZoneId?: string;
+  nameservers?: string[];
+  verifyToken?: string;
+  verified: boolean;
+}): Promise<UserCustomDomainRecord> {
+  const db = await readyDb();
+  const now = new Date().toISOString();
+  const cleanDomain = input.domain
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/\/.*$/, '')
+    .replace(/\.$/, '');
+  const col = db.collection<UserCustomDomainRecord>('host_user_custom_domains');
+  const existing = await col.findOne(
+    { userId: input.userId.trim(), domain: cleanDomain },
+    { projection: { _id: 0 } }
+  );
+
+  const id = existing?.id || `udom-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const doc: UserCustomDomainRecord = {
+    ...(existing || {}),
+    id,
+    userId: input.userId.trim(),
+    domain: cleanDomain,
+    method: input.method,
+    ...(input.cfAccountId?.trim() ? { cfAccountId: input.cfAccountId.trim() } : {}),
+    ...(input.cfZoneId?.trim() ? { cfZoneId: input.cfZoneId.trim() } : {}),
+    ...(Array.isArray(input.nameservers) && input.nameservers.length > 0
+      ? { nameservers: input.nameservers.slice(0, 4) }
+      : {}),
+    ...(input.verifyToken?.trim() ? { verifyToken: input.verifyToken.trim() } : {}),
+    verified: Boolean(input.verified),
+    ...(input.verified ? { verifiedAt: existing?.verifiedAt || now } : {}),
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  };
+
+  await col.updateOne(
+    { userId: doc.userId, domain: doc.domain },
+    { $set: doc },
+    { upsert: true }
+  );
+  return doc;
+}
+
+export async function deleteUserCustomDomain(
+  userId: string,
+  domainId: string
+): Promise<{ ok: boolean }> {
+  const db = await readyDb();
+  await db
+    .collection<UserCustomDomainRecord>('host_user_custom_domains')
+    .deleteOne({ id: domainId.trim(), userId: userId.trim() });
+  return { ok: true };
+}
+
+export async function listAdminDeployedApps(): Promise<AdminDeployedApp[]> {
+  const db = await readyDb();
+  return db
+    .collection<AdminDeployedApp>('admin_deployed_apps')
+    .find({}, { projection: { _id: 0 } })
+    .sort({ updatedAt: -1 })
+    .toArray();
+}
+
+export async function getAdminDeployedAppById(id: string): Promise<AdminDeployedApp | null> {
+  const db = await readyDb();
+  return db
+    .collection<AdminDeployedApp>('admin_deployed_apps')
+    .findOne({ id: id.trim() }, { projection: { _id: 0 } });
+}
+
+export async function upsertAdminDeployedApp(input: {
+  id?: string;
+  name: string;
+  slug: string;
+  containerName: string;
+  hostname?: string;
+  url?: string;
+  internalPort?: number | null;
+  egressMode?: 'direct' | 'vpn';
+  vpnProfile?: string;
+  buildPlan?: HostBuildPlan;
+}): Promise<AdminDeployedApp> {
+  const db = await readyDb();
+  const now = new Date().toISOString();
+  const col = db.collection<AdminDeployedApp>('admin_deployed_apps');
+  const existing = await col.findOne(
+    input.id ? { id: input.id.trim() } : { slug: input.slug.trim().toLowerCase() },
+    { projection: { _id: 0 } }
+  );
+
+  const id = existing?.id || `aapp-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const doc: AdminDeployedApp = {
+    ...(existing || {}),
+    id,
+    name: input.name.trim().slice(0, 80) || input.slug,
+    slug: input.slug.trim().toLowerCase(),
+    containerName: input.containerName.trim(),
+    ...(input.hostname?.trim() ? { hostname: input.hostname.trim().toLowerCase() } : {}),
+    ...(input.url?.trim() ? { url: input.url.trim() } : {}),
+    ...(input.internalPort !== undefined ? { internalPort: input.internalPort } : {}),
+    egressMode: input.egressMode === 'vpn' ? 'vpn' : 'direct',
+    ...(input.vpnProfile?.trim() ? { vpnProfile: input.vpnProfile.trim().toLowerCase() } : {}),
+    ...(input.buildPlan ? { buildPlan: input.buildPlan } : {}),
+    lastDeployedAt: now,
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  };
+
+  await col.updateOne({ id }, { $set: doc }, { upsert: true });
+  return doc;
+}
+
+export async function deleteAdminDeployedApp(id: string): Promise<{ ok: boolean }> {
+  const db = await readyDb();
+  await db.collection<AdminDeployedApp>('admin_deployed_apps').deleteOne({ id: id.trim() });
+  return { ok: true };
+}
+
+export async function updateHostingRequestCustomDomain(
+  userId: string,
+  requestId: string,
+  updates: Partial<
+    Pick<
+      HostingRequest,
+      | 'customDomain'
+      | 'customDomainMethod'
+      | 'customDomainCfAccountId'
+      | 'customDomainCfZoneId'
+      | 'customDomainVerified'
+      | 'customDomainNameservers'
+      | 'customDomainVerifyToken'
+      | 'liveUrl'
+    >
+  >
+): Promise<HostingRequest | null> {
+  const db = await readyDb();
+  const now = new Date().toISOString();
+  return db.collection<HostingRequest>('host_requests').findOneAndUpdate(
+    { id: requestId.trim(), userId: userId.trim() },
+    { $set: { ...updates, updatedAt: now } },
+    { returnDocument: 'after', projection: { _id: 0 } }
+  );
 }

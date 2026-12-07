@@ -2,11 +2,11 @@
 
 import React, { useEffect, useState } from 'react';
 import { useStore } from '@/context/StoreContext';
-import { formatPrice, generateNarrationCode } from '@/lib/format';
+import { formatPrice, generateNarrationCode, toSafeHttpUrl } from '@/lib/format';
 import { hostAuthHeaders } from '@/lib/host-client';
 import { CartItem, Order } from '@/lib/types';
 import AccessKeyAuthForm from './AccessKeyAuthForm';
-import { Check, Copy, CreditCard, KeyRound, Landmark, RefreshCw } from 'lucide-react';
+import { Check, Copy, CreditCard, KeyRound, Landmark, RefreshCw, User } from 'lucide-react';
 
 interface ShopCheckoutPanelProps {
   items: CartItem[];
@@ -62,12 +62,13 @@ export default function ShopCheckoutPanel({
     return (
       <div className="space-y-3">
         <div className="rounded-xl border border-amber-400/30 bg-amber-400/10 px-3.5 py-2.5 text-xs text-amber-200">
-          Your unique Access Key links shop purchases, bank transfer narration codes, and Hosting
-          together in one session.
+          Sign in with Google or an Access Key to link shop purchases, bank transfer narration
+          codes, and Hosting in one session.
         </div>
         <AccessKeyAuthForm
           compact
-          createTitle="Create Access Key to Checkout"
+          returnTo="/#shop"
+          createTitle="Sign In to Checkout"
           loginTitle="Sign In with Access Key"
           helperText="We remember your session for 90 days across Shop & Hosting."
         />
@@ -75,9 +76,14 @@ export default function ShopCheckoutPanel({
     );
   }
 
+  const paystackReady = paymentConfig.paystackEnabled;
+  const bankReady = paymentConfig.bankTransferEnabled;
+  const hasAnyPayment = paystackReady || bankReady;
+  const canPay = paymentMethod === 'Paystack' ? paystackReady : bankReady;
+
   const handleCheckout = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (items.length === 0) return;
+    if (items.length === 0 || !canPay) return;
 
     setSubmitting(true);
     setErrorMsg('');
@@ -142,12 +148,6 @@ export default function ShopCheckoutPanel({
   };
 
   const formattedTotal = formatPrice(total, profile.currencySymbol, profile.currencyCode);
-  const paystackReady = paymentConfig.paystackEnabled;
-  const bankReady = paymentConfig.bankTransferEnabled;
-  const neitherConfigured = !paystackReady && !bankReady;
-  const showPaystackBtn = paystackReady || neitherConfigured;
-  const showBankBtn = bankReady || neitherConfigured;
-  const canPay = paymentMethod === 'Paystack' ? paystackReady : bankReady;
 
   return (
     <form onSubmit={handleCheckout} className="space-y-3.5">
@@ -165,75 +165,87 @@ export default function ShopCheckoutPanel({
       {/* Unified Session Badge */}
       <div className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-zinc-950/80 px-3 py-2 text-xs">
         <div className="flex items-center gap-2 min-w-0">
-          <KeyRound className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+          {toSafeHttpUrl(accountUser.avatarUrl) ? (
+            <img
+              src={toSafeHttpUrl(accountUser.avatarUrl)!}
+              alt={accountUser.name}
+              referrerPolicy="no-referrer"
+              className="h-4 w-4 shrink-0 rounded-full object-cover"
+            />
+          ) : accountUser.keyHint ? (
+            <KeyRound className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+          ) : (
+            <User className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+          )}
           <span className="truncate font-medium text-zinc-200">{accountUser.name}</span>
           <span className="hidden truncate text-zinc-500 sm:inline">({accountUser.email})</span>
         </div>
-        <span className="font-mono-code shrink-0 rounded-md border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
-          Key ••••-{accountUser.keyHint}
-        </span>
+        {accountUser.keyHint ? (
+          <span className="font-mono-code shrink-0 rounded-md border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+            Key ••••-{accountUser.keyHint}
+          </span>
+        ) : (
+          <span className="shrink-0 rounded-md border border-emerald-400/30 bg-emerald-400/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+            Google
+          </span>
+        )}
       </div>
 
-      {/* 2-Option Payment Switcher: Paystack | Bank Transfer */}
-      <div>
-        <label className="mb-1.5 block text-[11px] font-medium text-zinc-400">
-          Choose Payment Method
-        </label>
-        <div
-          className={`grid ${
-            showPaystackBtn && showBankBtn ? 'grid-cols-2' : 'grid-cols-1'
-          } gap-2 rounded-xl border border-white/10 bg-zinc-950 p-1`}
-        >
-          {showPaystackBtn && (
-            <button
-              type="button"
-              disabled={!paystackReady}
-              onClick={() => {
-                setPaymentMethod('Paystack');
-                setErrorMsg('');
-              }}
-              className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition disabled:cursor-not-allowed disabled:bg-zinc-900 disabled:text-zinc-500 cursor-pointer ${
-                paymentMethod === 'Paystack'
-                  ? 'bg-amber-400 text-zinc-950'
-                  : 'text-zinc-400 hover:text-zinc-100'
-              }`}
-            >
-              <CreditCard className="h-3.5 w-3.5" />
-              <span>{paystackReady ? 'Paystack' : 'Disabled'}</span>
-            </button>
-          )}
-          {showBankBtn && (
-            <button
-              type="button"
-              disabled={!bankReady}
-              onClick={() => {
-                setPaymentMethod('Bank Transfer');
-                setErrorMsg('');
-              }}
-              className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition disabled:cursor-not-allowed disabled:bg-zinc-900 disabled:text-zinc-500 cursor-pointer ${
-                paymentMethod === 'Bank Transfer'
-                  ? 'bg-emerald-400 text-zinc-950'
-                  : 'text-zinc-400 hover:text-zinc-100'
-              }`}
-            >
-              <Landmark className="h-3.5 w-3.5" />
-              <span>{bankReady ? 'Bank Transfer' : 'Disabled'}</span>
-            </button>
-          )}
+      {/* Payment Method Switcher (only configured methods shown) */}
+      {hasAnyPayment ? (
+        <div>
+          <label className="mb-1.5 block text-[11px] font-medium text-zinc-400">
+            Choose Payment Method
+          </label>
+          <div
+            className={`grid ${
+              paystackReady && bankReady ? 'grid-cols-2' : 'grid-cols-1'
+            } gap-2 rounded-xl border border-white/10 bg-zinc-950 p-1`}
+          >
+            {paystackReady && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPaymentMethod('Paystack');
+                  setErrorMsg('');
+                }}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition cursor-pointer ${
+                  paymentMethod === 'Paystack'
+                    ? 'bg-amber-400 text-zinc-950'
+                    : 'text-zinc-400 hover:text-zinc-100'
+                }`}
+              >
+                <CreditCard className="h-3.5 w-3.5" />
+                <span>Paystack</span>
+              </button>
+            )}
+            {bankReady && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPaymentMethod('Bank Transfer');
+                  setErrorMsg('');
+                }}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition cursor-pointer ${
+                  paymentMethod === 'Bank Transfer'
+                    ? 'bg-emerald-400 text-zinc-950'
+                    : 'text-zinc-400 hover:text-zinc-100'
+                }`}
+              >
+                <Landmark className="h-3.5 w-3.5" />
+                <span>Bank Transfer</span>
+              </button>
+            )}
+          </div>
         </div>
-      </div>
+      ) : null}
 
-      {paymentMethod === 'Paystack' ? (
-        <p
-          className={`text-[11px] ${
-            paymentConfig.paystackEnabled ? 'text-zinc-400' : 'text-amber-300'
-          }`}
-        >
-          {paymentConfig.paystackEnabled
-            ? 'You will be redirected securely to Paystack (Card / Bank / USSD) and automatically verified back here.'
-            : 'Paystack is not active yet'}
+      {paymentMethod === 'Paystack' && paystackReady ? (
+        <p className="text-[11px] text-zinc-400">
+          You will be redirected securely to Paystack (Card / Bank / USSD) and automatically
+          verified back here.
         </p>
-      ) : paymentConfig.bankTransferEnabled && paymentConfig.bankTransfer ? (
+      ) : paymentMethod === 'Bank Transfer' && bankReady && paymentConfig.bankTransfer ? (
         <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-[11px] space-y-1.5">
           <div className="flex items-center justify-between font-semibold text-emerald-300">
             <span className="inline-flex items-center gap-1.5">
@@ -325,12 +337,7 @@ export default function ShopCheckoutPanel({
             </div>
           </div>
         </div>
-      ) : (
-        <p className="text-[11px] text-amber-300">
-          Direct Bank Transfer is not active yet — configure bank details in Admin -&gt; Profile
-          &amp; Settings.
-        </p>
-      )}
+      ) : null}
 
       <div>
         <label className="mb-1 block text-[11px] font-medium text-zinc-400">
@@ -357,25 +364,25 @@ export default function ShopCheckoutPanel({
         <span className="font-mono-code text-xl font-bold text-zinc-100">{formattedTotal}</span>
       </div>
 
-      <button
-        type="submit"
-        disabled={submitting || !canPay}
-        className={`w-full rounded-xl py-3 text-sm font-semibold text-zinc-950 transition disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500 cursor-pointer ${
-          paymentMethod === 'Bank Transfer'
-            ? 'bg-emerald-400 hover:bg-emerald-300'
-            : 'bg-amber-400 hover:bg-amber-300'
-        }`}
-      >
-        {!canPay
-          ? 'Disabled'
-          : submitting
+      {canPay ? (
+        <button
+          type="submit"
+          disabled={submitting}
+          className={`w-full rounded-xl py-3 text-sm font-semibold text-zinc-950 transition disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500 cursor-pointer ${
+            paymentMethod === 'Bank Transfer'
+              ? 'bg-emerald-400 hover:bg-emerald-300'
+              : 'bg-amber-400 hover:bg-amber-300'
+          }`}
+        >
+          {submitting
             ? paymentMethod === 'Paystack'
               ? 'Redirecting to Paystack...'
               : 'Recording Order...'
             : paymentMethod === 'Paystack'
               ? `Pay ${formattedTotal} via Paystack`
               : `Submit Bank Transfer Order (${formattedTotal})`}
-      </button>
+        </button>
+      ) : null}
     </form>
   );
 }

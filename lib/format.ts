@@ -1,4 +1,4 @@
-import { FontScale, ProjectStatus, ProductType } from './types';
+import { ContainerMode, FontScale, ProjectStatus, ProductType } from './types';
 
 export function formatPrice(amount: number, symbol = '$', code = 'USD'): string {
   if (amount <= 0) return 'Free';
@@ -17,30 +17,30 @@ export const PROJECT_STATUS_META: Record<
   in_progress: {
     label: 'In Progress',
     dotColor: '#f59e0b',
-    bg: 'rgba(245, 158, 11, 0.12)',
-    border: 'rgba(245, 158, 11, 0.28)',
-    text: '#fbbf24',
+    bg: 'var(--status-progress-bg, rgba(245, 158, 11, 0.12))',
+    border: 'var(--status-progress-border, rgba(245, 158, 11, 0.28))',
+    text: 'var(--status-progress-text, #fbbf24)',
   },
   live: {
     label: 'Live',
     dotColor: '#10b981',
-    bg: 'rgba(16, 185, 129, 0.12)',
-    border: 'rgba(16, 185, 129, 0.28)',
-    text: '#34d399',
+    bg: 'var(--status-live-bg, rgba(16, 185, 129, 0.12))',
+    border: 'var(--status-live-border, rgba(16, 185, 129, 0.28))',
+    text: 'var(--status-live-text, #34d399)',
   },
   completed: {
     label: 'Completed',
-    dotColor: '#60a5fa',
-    bg: 'rgba(96, 165, 250, 0.12)',
-    border: 'rgba(96, 165, 250, 0.28)',
-    text: '#93c5fd',
+    dotColor: '#3b82f6',
+    bg: 'var(--status-completed-bg, rgba(96, 165, 250, 0.12))',
+    border: 'var(--status-completed-border, rgba(96, 165, 250, 0.28))',
+    text: 'var(--status-completed-text, #93c5fd)',
   },
   archived: {
     label: 'Archived',
     dotColor: '#71717a',
-    bg: 'rgba(113, 113, 122, 0.15)',
-    border: 'rgba(113, 113, 122, 0.3)',
-    text: '#a1a1aa',
+    bg: 'var(--status-archived-bg, rgba(113, 113, 122, 0.15))',
+    border: 'var(--status-archived-border, rgba(113, 113, 122, 0.3))',
+    text: 'var(--status-archived-text, #a1a1aa)',
   },
 };
 
@@ -62,13 +62,46 @@ export const FONT_SCALE_OPTIONS: {
 ];
 
 export function normalizeFontScale(value?: string | null): FontScale {
-  if (value === 'medium' || value === 'large' || value === 'small') return value;
-  return 'small';
+  if (value === 'small' || value === 'large' || value === 'medium') return value;
+  return 'medium';
 }
 
 export function getFontScalePx(value?: string | null): number {
   const scale = normalizeFontScale(value);
-  return FONT_SCALE_OPTIONS.find(opt => opt.id === scale)?.px ?? 12;
+  return FONT_SCALE_OPTIONS.find(opt => opt.id === scale)?.px ?? 14;
+}
+
+export const CONTAINER_MODE_OPTIONS: {
+  id: ContainerMode;
+  label: string;
+  shortLabel: string;
+  description: string;
+}[] = [
+  {
+    id: 'container',
+    label: 'Container (Boxed)',
+    shortLabel: 'Boxed',
+    description: 'Centered max-width layout',
+  },
+  {
+    id: 'fluid',
+    label: 'Container Fluid (Full Width)',
+    shortLabel: 'Fluid',
+    description: 'Edge-to-edge full-width layout',
+  },
+];
+
+export function normalizeContainerMode(value?: string | null): ContainerMode {
+  return value === 'fluid' ? 'fluid' : 'container';
+}
+
+export function getContainerClass(
+  mode?: string | null,
+  boxedMaxClass = 'max-w-6xl'
+): string {
+  return normalizeContainerMode(mode) === 'fluid'
+    ? 'w-full max-w-none'
+    : `mx-auto w-full ${boxedMaxClass}`;
 }
 
 const NARRATION_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';

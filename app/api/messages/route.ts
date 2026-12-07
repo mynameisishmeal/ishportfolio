@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { addMessage, getMessages } from '@/lib/store';
 import { isAdminAuthenticated } from '@/lib/auth';
 import {
-  checkMultiRateLimit,
+  checkMultiPersistentRateLimit,
   detectBotPayload,
   getClientIp,
   rateLimitHeaders,
@@ -66,7 +66,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const rate = checkMultiRateLimit([
+    const rate = await checkMultiPersistentRateLimit([
       { namespace: 'contact-burst', key: ip, maxRequests: 2, windowMs: 60_000 },
       { namespace: 'contact-ip', key: ip, maxRequests: 5, windowMs: 15 * 60_000 },
       {

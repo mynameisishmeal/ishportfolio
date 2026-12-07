@@ -21,7 +21,7 @@ export async function createAdminSessionToken(): Promise<string> {
   return `${payloadB64}.${sig}`;
 }
 
-export async function verifyAdminSessionToken(token: string | undefined): Promise<boolean> {
+async function verifyAdminSessionToken(token: string | undefined): Promise<boolean> {
   if (!token || !token.includes('.')) return false;
   const [payloadB64, providedSig] = token.split('.');
   if (!payloadB64 || !providedSig) return false;

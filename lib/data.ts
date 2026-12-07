@@ -3,6 +3,8 @@ import {
   AdminSettings,
   AppDataStore,
   BankTransferConfig,
+  GoogleAuthConfig,
+  HostAgentConfig,
   HostingConfig,
   PaystackConfig,
   Product,
@@ -12,8 +14,8 @@ import {
 } from './types';
 
 export const INITIAL_PROFILE: SiteProfile = {
-  name: 'Ishmeal',
-  brandTitle: 'Ishmeal',
+  name: 'iabraham',
+  brandTitle: 'iabraham',
   role: 'Full-Stack Developer & Systems Builder',
   headline: 'Building apps, business tools, and security utilities.',
   bio: 'I design and build full-stack web applications, point-of-sale and fintech systems, and developer tools. Explore what I am currently working on or browse products and services in my shop.',
@@ -21,11 +23,11 @@ export const INITIAL_PROFILE: SiteProfile = {
     'I focus on shipping practical software that solves real problems—from full-stack Next.js and database-backed platforms to Python automation, browser diagnostics, and business POS systems. Everything listed here is built, maintained, or offered directly by me.',
   location: 'Remote / Global',
   availability: 'Available for new projects',
-  email: 'hello@ishmeal.dev',
-  githubUrl: 'https://github.com/mynameisishmeal',
+  email: 'hello@iabraham.space',
+  githubUrl: 'https://github.com/iabraham',
   xUrl: '',
   linkedinUrl: '',
-  telegramHandle: '@mynameisishmeal',
+  telegramHandle: '@iabraham',
   skills: [
     'Next.js',
     'TypeScript',
@@ -41,7 +43,8 @@ export const INITIAL_PROFILE: SiteProfile = {
   announcement: '',
   currencyCode: 'USD',
   currencySymbol: '$',
-  fontScale: 'small',
+  fontScale: 'medium',
+  containerMode: 'container',
 };
 
 const nowIso = '2026-11-19T00:00:00.000Z';
@@ -64,7 +67,7 @@ export const INITIAL_PROJECTS: ProjectItem[] = [
     ],
     imageUrl: '',
     liveUrl: '',
-    repoUrl: 'https://github.com/mynameisishmeal',
+    repoUrl: 'https://github.com/iabraham',
     featured: true,
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -85,7 +88,7 @@ export const INITIAL_PROJECTS: ProjectItem[] = [
     ],
     imageUrl: '',
     liveUrl: '',
-    repoUrl: 'https://github.com/mynameisishmeal',
+    repoUrl: 'https://github.com/iabraham',
     featured: true,
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -106,7 +109,7 @@ export const INITIAL_PROJECTS: ProjectItem[] = [
     ],
     imageUrl: '',
     liveUrl: '',
-    repoUrl: 'https://github.com/mynameisishmeal',
+    repoUrl: 'https://github.com/iabraham',
     featured: true,
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -127,7 +130,7 @@ export const INITIAL_PROJECTS: ProjectItem[] = [
     ],
     imageUrl: '',
     liveUrl: '',
-    repoUrl: 'https://github.com/mynameisishmeal',
+    repoUrl: 'https://github.com/iabraham',
     featured: false,
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -148,7 +151,7 @@ export const INITIAL_PROJECTS: ProjectItem[] = [
     ],
     imageUrl: '',
     liveUrl: '',
-    repoUrl: 'https://github.com/mynameisishmeal',
+    repoUrl: 'https://github.com/iabraham',
     featured: false,
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -250,9 +253,9 @@ export const DEFAULT_TELEGRAM_CONFIG: TelegramConfig = {
 };
 
 export const DEFAULT_PAYSTACK_CONFIG: PaystackConfig = {
-  enabled: Boolean(process.env.PAYSTACK_SECRET_KEY),
-  publicKey: process.env.PAYSTACK_PUBLIC_KEY || '',
-  secretKey: process.env.PAYSTACK_SECRET_KEY || '',
+  enabled: false,
+  publicKey: '',
+  secretKey: '',
 };
 
 export const DEFAULT_BANK_TRANSFER_CONFIG: BankTransferConfig = {
@@ -263,20 +266,159 @@ export const DEFAULT_BANK_TRANSFER_CONFIG: BankTransferConfig = {
   instructions: 'Include your order/project reference in the transfer narration.',
 };
 
+export function resolvePaystackConfigWithEnv(
+  adminCfg?: Partial<PaystackConfig> | null,
+  env: NodeJS.ProcessEnv = process.env
+): { config: PaystackConfig; fromEnv: boolean } {
+  const envSecret = (env.PAYSTACK_SECRET_KEY || '').trim();
+  const envPublic = (env.PAYSTACK_PUBLIC_KEY || '').trim();
+  const db: PaystackConfig = {
+    ...DEFAULT_PAYSTACK_CONFIG,
+    ...(adminCfg || {}),
+  };
+
+  if (envSecret) {
+    return {
+      fromEnv: true,
+      config: {
+        enabled: true,
+        secretKey: envSecret,
+        publicKey: envPublic || db.publicKey || '',
+      },
+    };
+  }
+
+  return {
+    fromEnv: false,
+    config: {
+      enabled: Boolean(db.enabled && db.secretKey),
+      secretKey: db.secretKey || '',
+      publicKey: envPublic || db.publicKey || '',
+    },
+  };
+}
+
+export function resolveBankTransferConfigWithEnv(
+  adminCfg?: Partial<BankTransferConfig> | null,
+  env: NodeJS.ProcessEnv = process.env
+): { config: BankTransferConfig; fromEnv: boolean } {
+  const envBankName = (env.BANK_TRANSFER_BANK_NAME || '').trim();
+  const envAccountName = (env.BANK_TRANSFER_ACCOUNT_NAME || '').trim();
+  const envAccountNumber = (env.BANK_TRANSFER_ACCOUNT_NUMBER || '').trim();
+  const envInstructions = (env.BANK_TRANSFER_INSTRUCTIONS || '').trim();
+  const db: BankTransferConfig = {
+    ...DEFAULT_BANK_TRANSFER_CONFIG,
+    ...(adminCfg || {}),
+  };
+
+  if (envBankName && envAccountName && envAccountNumber) {
+    return {
+      fromEnv: true,
+      config: {
+        enabled: true,
+        bankName: envBankName,
+        accountName: envAccountName,
+        accountNumber: envAccountNumber,
+        instructions:
+          envInstructions || db.instructions || DEFAULT_BANK_TRANSFER_CONFIG.instructions,
+      },
+    };
+  }
+
+  const bankName = envBankName || db.bankName || '';
+  const accountName = envAccountName || db.accountName || '';
+  const accountNumber = envAccountNumber || db.accountNumber || '';
+  const instructions = envInstructions || db.instructions || '';
+
+  return {
+    fromEnv: false,
+    config: {
+      enabled: Boolean(db.enabled && bankName && accountName && accountNumber),
+      bankName,
+      accountName,
+      accountNumber,
+      instructions,
+    },
+  };
+}
+
 export const DEFAULT_HOSTING_CONFIG: HostingConfig = {
   price: 50000,
+  onshorePrice: 25000,
+  offshorePrice: 50000,
   redirectFee: 15000,
+  vpnAddonFee: 20000,
+  exclusiveDomainFee: 15000,
+  customDomainFee: 5000,
+  platformSubdomainBase: '0uth.com',
   currencyCode: 'NGN',
   currencySymbol: '₦',
-  badge: 'Managed Hosting',
-  title: 'Host Your Project ZIP',
+  badge: 'Dual-Engine Hosting',
+  title: 'Onshore (Wasmer Edge) & Offshore (Ubuntu) ZIP Hosting',
   subtitle:
-    'Generate your unique access key, pay the one-time hosting fee, upload your .zip project folder, and receive your live link once deployed.',
+    'Upload a .zip project and deploy live automatically: choose fast Onshore Wasmer Edge or Offshore Ubuntu Docker with full .htaccess support & Country VPN.',
   supportedStacksNotice:
-    'Only PHP and Node.js projects are supported for managed ZIP hosting.',
+    'Supports Static HTML, PHP, Node.js / Next.js, and Python from Day 1. Offshore supports .htaccess and Country VPN egress.',
+  availableVpnCountries: ['Italy', 'USA', 'UK', 'Germany', 'Netherlands', 'Canada'],
 };
 
-export function createInitialSettings(): AdminSettings {
+export const DEFAULT_HOST_AGENT_CONFIG: HostAgentConfig = {
+  enabled: false,
+  baseUrl: '',
+  authToken: '',
+  signingSecret: '',
+};
+
+export function resolveHostAgentConfigWithEnv(
+  adminCfg?: Partial<HostAgentConfig> | null,
+  env: NodeJS.ProcessEnv = process.env
+): { config: HostAgentConfig; fromEnv: boolean } {
+  const envUrl = (env.UBUNTU_HOST_AGENT_URL || '').trim().replace(/\/+$/, '');
+  const envToken = (env.UBUNTU_HOST_AGENT_TOKEN || '').trim();
+  const envSecret = (env.UBUNTU_HOST_AGENT_SECRET || '').trim();
+  const db: HostAgentConfig = {
+    ...DEFAULT_HOST_AGENT_CONFIG,
+    ...(adminCfg || {}),
+  };
+
+  if (envUrl && envToken && envSecret) {
+    return {
+      fromEnv: true,
+      config: {
+        enabled: true,
+        baseUrl: envUrl,
+        authToken: envToken,
+        signingSecret: envSecret,
+      },
+    };
+  }
+
+  const baseUrl = (envUrl || db.baseUrl || '').trim().replace(/\/+$/, '');
+  const authToken = (envToken || db.authToken || '').trim();
+  const signingSecret = (envSecret || db.signingSecret || '').trim();
+
+  return {
+    fromEnv: false,
+    config: {
+      enabled: Boolean(db.enabled && baseUrl && authToken && signingSecret),
+      baseUrl,
+      authToken,
+      signingSecret,
+    },
+  };
+}
+
+export const DEFAULT_GOOGLE_AUTH_CONFIG: GoogleAuthConfig = {
+  enabled: Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET),
+  clientId: process.env.GOOGLE_CLIENT_ID || '',
+  clientSecret: process.env.GOOGLE_CLIENT_SECRET || '',
+  adminEmails: (process.env.ADMIN_GOOGLE_EMAILS || '')
+    .split(/[\n,;]+/)
+    .map(e => e.trim().toLowerCase())
+    .filter(Boolean),
+};
+
+function createInitialSettings(): AdminSettings {
   return {
     masterPin: process.env.ADMIN_PIN?.trim() || '',
     sessionSecret: crypto.randomBytes(32).toString('hex'),
@@ -284,6 +426,11 @@ export function createInitialSettings(): AdminSettings {
     paystack: { ...DEFAULT_PAYSTACK_CONFIG },
     bankTransfer: { ...DEFAULT_BANK_TRANSFER_CONFIG },
     hosting: { ...DEFAULT_HOSTING_CONFIG },
+    googleAuth: {
+      ...DEFAULT_GOOGLE_AUTH_CONFIG,
+      adminEmails: [...DEFAULT_GOOGLE_AUTH_CONFIG.adminEmails],
+    },
+    hostAgent: { ...DEFAULT_HOST_AGENT_CONFIG },
   };
 }
 

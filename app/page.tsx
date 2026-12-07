@@ -5,7 +5,7 @@ import ChatWidget from '@/components/ChatWidget';
 
 export default function HomePage() {
   return (
-    <div className="flex h-[100dvh] flex-col overflow-hidden bg-zinc-950 text-zinc-100">
+    <div className="flex min-h-screen flex-col bg-zinc-950 text-zinc-100">
       <Navbar />
       <BookStage />
       <ChatWidget />

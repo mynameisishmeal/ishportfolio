@@ -7,19 +7,21 @@ import {
 } from '@/lib/host-auth';
 import {
   getBankTransferConfig,
+  getGoogleAuthConfig,
   getOrdersByUserId,
   getPaystackConfig,
 } from '@/lib/store';
-import { DEFAULT_BANK_TRANSFER_CONFIG } from '@/lib/data';
-import { safeErrorMessage } from '@/lib/security';
+import { DEFAULT_BANK_TRANSFER_CONFIG, DEFAULT_GOOGLE_AUTH_CONFIG } from '@/lib/data';
+import { isSecureRequest, safeErrorMessage } from '@/lib/security';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: Request) {
   try {
-    const [paystackCfg, bankCfg, session] = await Promise.all([
+    const [paystackCfg, bankCfg, googleCfg, session] = await Promise.all([
       getPaystackConfig().catch(() => ({ enabled: false, secretKey: '', publicKey: '' })),
       getBankTransferConfig().catch(() => DEFAULT_BANK_TRANSFER_CONFIG),
+      getGoogleAuthConfig().catch(() => DEFAULT_GOOGLE_AUTH_CONFIG),
       getAuthenticatedHostSession(request),
     ]);
 
@@ -46,13 +48,14 @@ export async function GET(request: Request) {
             }
           : null,
       },
+      auth: {
+        googleEnabled: Boolean(googleCfg.enabled && googleCfg.clientId && googleCfg.clientSecret),
+      },
     });
 
     if (session) {
       const refreshedToken = await signHostSessionCookie(session.sessionId);
-      const isHttps =
-        request.url.startsWith('https://') ||
-        request.headers.get('x-forwarded-proto') === 'https';
+      const isHttps = isSecureRequest(request);
       res.cookies.set(HOST_COOKIE_NAME, refreshedToken, {
         httpOnly: true,
         sameSite: 'lax',

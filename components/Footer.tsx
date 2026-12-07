@@ -3,46 +3,40 @@
 import React from 'react';
 import Link from 'next/link';
 import { useStore } from '@/context/StoreContext';
-import MotionReveal from './MotionReveal';
 
 export default function Footer() {
-  const { profile, goToPage } = useStore();
+  const { profile, goToPage, containerClass } = useStore();
 
   return (
-    <footer className="overflow-x-clip border-t border-white/[0.08] bg-zinc-950 px-4 py-6 sm:px-6">
-      <MotionReveal mode="scroll" rootMargin="0px" threshold={0.01}>
-        <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-4 sm:flex-row sm:items-center">
-          <div>
-            <div className="font-display text-sm font-bold text-zinc-100">
-              {profile.brandTitle || profile.name}
-            </div>
-            <p className="mt-1 text-xs text-zinc-500">
-              &copy; {new Date().getFullYear()} {profile.name}. Personal portfolio &amp; shop.
-            </p>
-          </div>
+    <footer className="overflow-x-clip border-t border-white/[0.06] px-4 py-8 sm:px-6">
+      <div
+        className={`flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-center ${containerClass}`}
+      >
+        <p className="text-xs text-zinc-500">
+          &copy; {new Date().getFullYear()} {profile.name}
+        </p>
 
-          <div className="flex flex-wrap items-center gap-5 text-xs text-zinc-400">
-            <button type="button" onClick={() => goToPage(1)} className="hover:text-zinc-100 cursor-pointer">
-              Projects
-            </button>
-            <button type="button" onClick={() => goToPage(2)} className="hover:text-zinc-100 cursor-pointer">
-              Shop
-            </button>
-            <button type="button" onClick={() => goToPage(3)} className="hover:text-zinc-100 cursor-pointer">
-              Host
-            </button>
-            <button type="button" onClick={() => goToPage(4)} className="hover:text-zinc-100 cursor-pointer">
-              About
-            </button>
-            <button type="button" onClick={() => goToPage(5)} className="hover:text-zinc-100 cursor-pointer">
-              Contact
-            </button>
-            <Link href="/admin" className="text-amber-300/90 hover:text-amber-200">
-              Admin
-            </Link>
-          </div>
+        <div className="flex flex-wrap items-center gap-6 text-xs text-zinc-400">
+          <button type="button" onClick={() => goToPage(1)} className="transition hover:text-zinc-100 cursor-pointer">
+            Projects
+          </button>
+          <button type="button" onClick={() => goToPage(2)} className="transition hover:text-zinc-100 cursor-pointer">
+            Shop
+          </button>
+          <button type="button" onClick={() => goToPage(3)} className="transition hover:text-zinc-100 cursor-pointer">
+            Host
+          </button>
+          <button type="button" onClick={() => goToPage(4)} className="transition hover:text-zinc-100 cursor-pointer">
+            About
+          </button>
+          <button type="button" onClick={() => goToPage(5)} className="transition hover:text-zinc-100 cursor-pointer">
+            Contact
+          </button>
+          <Link href="/admin" className="text-amber-300 transition hover:opacity-80">
+            Admin
+          </Link>
         </div>
-      </MotionReveal>
+      </div>
     </footer>
   );
 }

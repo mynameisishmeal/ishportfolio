@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MessageCircle, Send, User, X } from 'lucide-react';
 import { useStore } from '@/context/StoreContext';
+import { toSafeHttpUrl } from '@/lib/format';
 import { ChatMessage } from '@/lib/types';
 
 const CHAT_STORAGE_KEY = 'ish_chat_state_v1';
@@ -68,7 +69,14 @@ function formatMessageTime(iso: string): string {
 }
 
 export default function ChatWidget() {
-  const { profile, isCartOpen, completedOrder } = useStore();
+  const {
+    profile,
+    isCartOpen,
+    isAuthModalOpen,
+    completedOrder,
+    accountUser,
+    googleAuthEnabled,
+  } = useStore();
   const [hydrated, setHydrated] = useState(false);
   const [isOpen, setIsOpen] = useState(false);
   const [chatId, setChatId] = useState('');
@@ -89,7 +97,7 @@ export default function ChatWidget() {
   messagesRef.current = messages;
   visitorNameRef.current = visitorName;
 
-  const ownerName = profile.name || 'Ishmeal';
+  const ownerName = profile.name || 'iabraham';
 
   const adminMessageCount = useMemo(
     () => messages.filter(m => m.sender === 'admin').length,
@@ -118,8 +126,11 @@ export default function ChatWidget() {
             }),
           });
           if (!res.ok) break;
-          const data = await res.json();
+          const data = await res.json().catch(() => null);
           if (data?.success && data?.thread?.messages) {
+            if (isValidId(data.chatId)) {
+              setChatId(prev => (prev === data.chatId ? prev : data.chatId));
+            }
             const serverMsgs: LocalChatMessage[] = data.thread.messages.map(
               (m: ChatMessage) => ({ ...m, pending: false })
             );
@@ -220,6 +231,13 @@ export default function ChatWidget() {
     void syncFromServer();
   }, [persist, syncFromServer]);
 
+  // Auto-fill visitor name from signed-in Google / Access Key account when empty
+  useEffect(() => {
+    if (accountUser?.name && !visitorNameRef.current.trim()) {
+      setVisitorName(accountUser.name);
+    }
+  }, [accountUser?.name]);
+
   // Persist every message/name/seen-count update to both localStorage and cookie
   useEffect(() => {
     if (!hydrated || !chatId) return;
@@ -297,8 +315,11 @@ export default function ChatWidget() {
           website,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
       if (res.ok && data?.success && data?.thread?.messages) {
+        if (isValidId(data.chatId)) {
+          setChatId(prev => (prev === data.chatId ? prev : data.chatId));
+        }
         setSyncState('synced');
         const serverMsgs: LocalChatMessage[] = data.thread.messages.map(
           (m: ChatMessage) => ({ ...m, pending: false })
@@ -324,7 +345,7 @@ export default function ChatWidget() {
     }
   };
 
-  if (!hydrated || isCartOpen || completedOrder) {
+  if (!hydrated || isCartOpen || isAuthModalOpen || completedOrder) {
     return null;
   }
 
@@ -377,9 +398,18 @@ export default function ChatWidget() {
             </button>
           </div>
 
-          {/* Optional visitor name strip */}
+          {/* Optional visitor name strip + Google shortcut */}
           <div className="flex items-center gap-2 border-b border-white/10 bg-zinc-900/50 px-3.5 py-2">
-            <User className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+            {accountUser && toSafeHttpUrl(accountUser.avatarUrl) ? (
+              <img
+                src={toSafeHttpUrl(accountUser.avatarUrl)!}
+                alt={accountUser.name}
+                referrerPolicy="no-referrer"
+                className="h-4 w-4 shrink-0 rounded-full object-cover"
+              />
+            ) : (
+              <User className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+            )}
             <input
               type="text"
               value={visitorName}
@@ -387,8 +417,29 @@ export default function ChatWidget() {
               maxLength={60}
               placeholder="Your name (optional)"
               aria-label="Your name"
-              className="w-full bg-transparent text-xs text-zinc-200 placeholder-zinc-500 focus:outline-none"
+              className="w-full min-w-0 bg-transparent text-xs text-zinc-200 placeholder-zinc-500 focus:outline-none"
             />
+            {accountUser ? (
+              <span className="shrink-0 rounded-md border border-emerald-400/25 bg-emerald-400/10 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                Signed in
+              </span>
+            ) : googleAuthEnabled ? (
+              <button
+                type="button"
+                onClick={() => {
+                  const target =
+                    typeof window !== 'undefined'
+                      ? `${window.location.pathname || '/'}${window.location.hash || ''}`
+                      : '/';
+                  window.location.assign(
+                    `/api/auth/google/start?mode=customer&returnTo=${encodeURIComponent(target)}`
+                  );
+                }}
+                className="shrink-0 rounded-md border border-white/15 bg-white px-2 py-0.5 text-[10px] font-semibold text-zinc-950 transition hover:bg-zinc-200 cursor-pointer"
+              >
+                Google
+              </button>
+            ) : null}
           </div>
 
           {/* Messages */}

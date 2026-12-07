@@ -6,7 +6,7 @@ import {
   createAdminSessionToken,
   isAdminAuthenticated,
 } from '@/lib/auth';
-import { hashPin, safeErrorMessage, verifyPin, verifySameOrigin } from '@/lib/security';
+import { hashPin, isSecureRequest, safeErrorMessage, verifyPin, verifySameOrigin } from '@/lib/security';
 
 export const dynamic = 'force-dynamic';
 
@@ -64,9 +64,7 @@ export async function POST(request: Request) {
       adminSessionSecret: crypto.randomBytes(32).toString('hex'),
     });
 
-    const isHttps =
-      request.url.startsWith('https://') ||
-      request.headers.get('x-forwarded-proto') === 'https';
+    const isHttps = isSecureRequest(request);
 
     const freshToken = await createAdminSessionToken();
     const response = NextResponse.json({ success: true, message: 'Admin PIN updated.' });

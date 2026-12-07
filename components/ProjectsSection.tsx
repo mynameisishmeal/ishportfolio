@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
-import Link from 'next/link';
 import { useStore } from '@/context/StoreContext';
 import { PROJECT_STATUS_META, toSafeHttpUrl } from '@/lib/format';
 import { ProjectItem, ProjectStatus } from '@/lib/types';
@@ -27,7 +26,7 @@ const STATUS_FILTERS: { id: 'all' | ProjectStatus; label: string }[] = [
 ];
 
 export default function ProjectsSection() {
-  const { projects } = useStore();
+  const { projects, containerClass } = useStore();
   const [statusFilter, setStatusFilter] = useState<'all' | ProjectStatus>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [currentPage, setCurrentPage] = useState(1);
@@ -60,35 +59,27 @@ export default function ProjectsSection() {
   };
 
   return (
-    <section id="projects" className="overflow-x-clip px-6 py-10 sm:px-6 sm:py-14">
-      <div className="mx-auto max-w-6xl">
+    <section id="projects" className="overflow-x-clip px-4 py-8 sm:px-6 sm:py-12">
+      <div className={containerClass}>
         {/* Header */}
-        <MotionReveal mode="scroll">
+        <MotionReveal mode="mount">
           <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
             <div>
-              <div className="font-mono-code mb-2 inline-flex items-center gap-2 text-xs font-medium uppercase tracking-wider text-amber-300">
-                <FolderGit2 className="h-3.5 w-3.5" />
-                <span>Projects</span>
-              </div>
-              <h2 className="font-display text-3xl font-bold tracking-tight text-zinc-100 sm:text-4xl">
-                What I&apos;m Working On &amp; Shipped
-              </h2>
-              <p className="mt-2 max-w-xl text-sm text-zinc-400 sm:text-base">
-                Active builds, recent client platforms, and tools I&apos;ve developed.
+              <p className="mb-2 text-xs font-semibold uppercase tracking-[0.14em] text-amber-300">
+                Projects
               </p>
+              <h2 className="font-display text-3xl font-bold tracking-[-0.03em] text-zinc-100 sm:text-5xl">
+                Selected Work
+              </h2>
             </div>
-
-            <Link
-              href="/admin"
-              className="inline-flex items-center gap-1.5 self-start rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-xs font-medium text-zinc-300 transition hover:border-white/20 hover:text-white sm:self-auto"
-            >
-              <span>+ Add / Edit Projects</span>
-            </Link>
+            <span className="font-mono-code text-xs text-zinc-500">
+              {filtered.length} {filtered.length === 1 ? 'project' : 'projects'}
+            </span>
           </div>
         </MotionReveal>
 
         {/* Filters */}
-        <MotionReveal mode="scroll" delay={0.08}>
+        <MotionReveal mode="mount" delay={0.06}>
           <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex flex-wrap gap-2">
               {STATUS_FILTERS.map(tab => {
@@ -101,10 +92,10 @@ export default function ProjectsSection() {
                       setStatusFilter(tab.id);
                       setCurrentPage(1);
                     }}
-                    className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition cursor-pointer ${
+                    className={`rounded-full px-4 py-1.5 text-xs font-medium transition cursor-pointer ${
                       active
-                        ? 'bg-zinc-100 text-zinc-950'
-                        : 'border border-white/10 bg-white/[0.02] text-zinc-400 hover:border-white/20 hover:text-zinc-200'
+                        ? 'btn-editorial-primary font-semibold'
+                        : 'bg-zinc-900/60 text-zinc-400 hover:text-zinc-100'
                     }`}
                   >
                     {tab.label}
@@ -115,7 +106,7 @@ export default function ProjectsSection() {
 
             {categories.length > 2 && (
               <div className="flex items-center gap-2">
-                <span className="text-xs text-zinc-500">Category:</span>
+                <span className="text-xs text-zinc-500">Category</span>
                 <select
                   value={categoryFilter}
                   onChange={e => {
@@ -123,7 +114,7 @@ export default function ProjectsSection() {
                     setCurrentPage(1);
                   }}
                   aria-label="Filter projects by category"
-                  className="rounded-lg border border-white/10 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 outline-none focus:border-amber-400/50"
+                  className="rounded-full border border-white/10 bg-zinc-900/60 px-3.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-amber-400/50"
                 >
                   {categories.map(cat => (
                     <option key={cat} value={cat}>
@@ -136,34 +127,18 @@ export default function ProjectsSection() {
           </div>
         </MotionReveal>
 
-        {/* Outer Projects Container Card */}
-        <div className="mt-8 rounded-2xl border border-white/[0.08] bg-zinc-900/45 p-5 sm:p-6">
-          <div className="mb-5 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-3.5">
-            <span className="font-mono-code text-xs text-zinc-400">
-              {filtered.length === 0
-                ? '0 projects'
-                : `Showing ${startIndex + 1}–${Math.min(
-                    startIndex + PROJECTS_PER_PAGE,
-                    filtered.length
-                  )} of ${filtered.length} projects`}
-            </span>
-            {totalPages > 1 ? (
-              <span className="font-mono-code text-xs text-amber-300/90">
-                Page {safePage} / {totalPages}
-              </span>
-            ) : null}
-          </div>
-
+        {/* Airy Borderless Editorial Grid (No Outer Wrapper Box) */}
+        <div className="mt-8">
           {filtered.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-white/10 bg-zinc-950/50 p-10 text-center">
-              <Layers className="mx-auto h-8 w-8 text-zinc-600" />
+            <div className="rounded-3xl bg-zinc-900/60 p-12 text-center">
+              <Layers className="mx-auto h-8 w-8 text-zinc-500" />
               <p className="mt-3 text-sm font-medium text-zinc-300">No projects match this filter.</p>
               <p className="mt-1 text-xs text-zinc-500">
-                Add a new project from the Admin dashboard or switch filters above.
+                Switch filters above to explore other work.
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3 lg:gap-5">
+            <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
               {paginatedProjects.map((project, idx) => {
                 const statusMeta =
                   PROJECT_STATUS_META[project.status] || PROJECT_STATUS_META.in_progress;
@@ -171,27 +146,27 @@ export default function ProjectsSection() {
                   <MotionReveal
                     key={`${safePage}-${project.id}`}
                     mode="mount"
-                    delay={idx * 0.06}
-                    randomJitterMax={0.03}
+                    delay={idx * 0.05}
+                    randomJitterMax={0.02}
                     className="h-full"
                   >
                     <article
                       onClick={() => setSelectedProject(project)}
-                      className="group flex h-full cursor-pointer flex-col justify-between overflow-hidden rounded-2xl border border-white/[0.08] bg-zinc-950/75 transition duration-200 hover:-translate-y-1 hover:border-white/20 hover:bg-zinc-950"
+                      className="group flex h-full cursor-pointer flex-col justify-between overflow-hidden rounded-3xl bg-zinc-900/60 transition duration-300 hover:-translate-y-1"
                     >
                       <div>
                         {project.imageUrl ? (
-                          <div className="aspect-[16/9] w-full overflow-hidden border-b border-white/[0.06] bg-zinc-950">
+                          <div className="aspect-[16/10] w-full overflow-hidden bg-zinc-950/60">
                             <img
                               src={project.imageUrl}
                               alt={project.title}
-                              className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
+                              className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.04]"
                             />
                           </div>
                         ) : null}
 
-                        <div className="p-7 sm:p-6">
-                          <div className="mb-3.5 flex items-center justify-between gap-2">
+                        <div className="p-6 sm:p-7">
+                          <div className="mb-4 flex items-center justify-between gap-2">
                             <span
                               style={{
                                 background: statusMeta.bg,
@@ -207,12 +182,12 @@ export default function ProjectsSection() {
                               {statusMeta.label}
                             </span>
 
-                            <span className="font-mono-code text-[11px] text-zinc-400">
+                            <span className="text-[11px] font-medium text-zinc-400">
                               {project.category}
                             </span>
                           </div>
 
-                          <h3 className="font-display text-lg font-bold text-zinc-100 transition group-hover:text-amber-200">
+                          <h3 className="font-display text-xl font-bold tracking-tight text-zinc-100 transition group-hover:text-amber-300">
                             {project.title}
                           </h3>
 
@@ -221,17 +196,17 @@ export default function ProjectsSection() {
                           </p>
 
                           {project.techStack.length > 0 && (
-                            <div className="mt-4 flex flex-wrap gap-1.5">
+                            <div className="mt-5 flex flex-wrap gap-1.5">
                               {project.techStack.slice(0, 4).map(tech => (
                                 <span
                                   key={tech}
-                                  className="font-mono-code rounded-md border border-white/[0.06] bg-white/[0.03] px-2 py-0.5 text-[11px] text-zinc-300"
+                                  className="rounded-full bg-white/[0.06] px-2.5 py-0.5 text-[11px] font-medium text-zinc-300"
                                 >
                                   {tech}
                                 </span>
                               ))}
                               {project.techStack.length > 4 && (
-                                <span className="font-mono-code rounded-md px-1.5 py-0.5 text-[11px] text-zinc-500">
+                                <span className="px-1.5 py-0.5 text-[11px] text-zinc-500">
                                   +{project.techStack.length - 4}
                                 </span>
                               )}
@@ -240,9 +215,9 @@ export default function ProjectsSection() {
                         </div>
                       </div>
 
-                      <div className="flex items-center justify-between border-t border-white/[0.06] px-7 py-4 sm:px-6 sm:py-3.5">
-                        <span className="text-xs font-medium text-zinc-300 group-hover:text-amber-300">
-                          View details
+                      <div className="flex items-center justify-between border-t border-white/[0.06] px-6 py-4 sm:px-7">
+                        <span className="text-xs font-semibold text-zinc-300 transition group-hover:text-amber-300">
+                          Explore &rarr;
                         </span>
 
                         <div

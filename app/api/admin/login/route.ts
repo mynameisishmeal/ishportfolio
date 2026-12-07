@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { getSettings } from '@/lib/store';
 import { ADMIN_COOKIE_NAME, createAdminSessionToken } from '@/lib/auth';
 import { checkPersistentRateLimit, getClientIp, rateLimitHeaders } from '@/lib/rate-limit';
-import { safeErrorMessage, verifyPin, verifySameOrigin } from '@/lib/security';
+import { isSecureRequest, safeErrorMessage, verifyPin, verifySameOrigin } from '@/lib/security';
 
 export async function POST(request: Request) {
   try {
@@ -50,9 +50,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const isHttps =
-      request.url.startsWith('https://') ||
-      request.headers.get('x-forwarded-proto') === 'https';
+    const isHttps = isSecureRequest(request);
 
     const token = await createAdminSessionToken();
     const response = NextResponse.json({ success: true }, { headers: rlHeaders });

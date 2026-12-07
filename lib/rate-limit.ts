@@ -109,6 +109,33 @@ export async function checkPersistentRateLimit(options: {
   }
 }
 
+export async function checkMultiPersistentRateLimit(
+  checks: Array<{
+    namespace: string;
+    key: string;
+    maxRequests: number;
+    windowMs: number;
+  }>
+): Promise<RateLimitResult> {
+  let worstRemaining: RateLimitResult | null = null;
+  for (const check of checks) {
+    const res = await checkPersistentRateLimit(check);
+    if (!res.allowed) return res;
+    if (!worstRemaining || res.remaining < worstRemaining.remaining) {
+      worstRemaining = res;
+    }
+  }
+  return (
+    worstRemaining ?? {
+      allowed: true,
+      limit: 1,
+      remaining: 1,
+      resetAtMs: Date.now(),
+      retryAfterSeconds: 0,
+    }
+  );
+}
+
 export function checkRateLimit(options: {
   namespace: string;
   key: string;
@@ -158,33 +185,6 @@ export function checkRateLimit(options: {
     resetAtMs: now + options.windowMs,
     retryAfterSeconds: 0,
   };
-}
-
-export function checkMultiRateLimit(
-  checks: Array<{
-    namespace: string;
-    key: string;
-    maxRequests: number;
-    windowMs: number;
-  }>
-): RateLimitResult {
-  let worstRemaining: RateLimitResult | null = null;
-  for (const check of checks) {
-    const res = checkRateLimit(check);
-    if (!res.allowed) return res;
-    if (!worstRemaining || res.remaining < worstRemaining.remaining) {
-      worstRemaining = res;
-    }
-  }
-  return (
-    worstRemaining ?? {
-      allowed: true,
-      limit: 1,
-      remaining: 1,
-      resetAtMs: Date.now(),
-      retryAfterSeconds: 0,
-    }
-  );
 }
 
 export function rateLimitHeaders(result: RateLimitResult): Record<string, string> {

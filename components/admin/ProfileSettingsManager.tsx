@@ -2,9 +2,24 @@
 
 import React, { useEffect, useState } from 'react';
 import { useStore } from '@/context/StoreContext';
-import { FONT_SCALE_OPTIONS, normalizeFontScale } from '@/lib/format';
-import { FontScale } from '@/lib/types';
-import { CreditCard, Eye, EyeOff, KeyRound, Landmark, Save, Send } from 'lucide-react';
+import PasswordInput from '@/components/ui/PasswordInput';
+import {
+  CONTAINER_MODE_OPTIONS,
+  FONT_SCALE_OPTIONS,
+  normalizeContainerMode,
+  normalizeFontScale,
+} from '@/lib/format';
+import { ContainerMode, FontScale } from '@/lib/types';
+import {
+  Check,
+  Copy,
+  CreditCard,
+  Globe,
+  KeyRound,
+  Landmark,
+  Save,
+  Send,
+} from 'lucide-react';
 
 const CURRENCY_PRESETS = [
   { code: 'USD', symbol: '$', label: 'USD ($)' },
@@ -14,7 +29,8 @@ const CURRENCY_PRESETS = [
 ];
 
 export default function ProfileSettingsManager() {
-  const { profile, refreshProfile, resetFontScale } = useStore();
+  const { profile, refreshProfile, refreshAccount, resetFontScale, resetContainerMode } =
+    useStore();
 
   const [name, setName] = useState(profile.name);
   const [brandTitle, setBrandTitle] = useState(profile.brandTitle);
@@ -32,6 +48,9 @@ export default function ProfileSettingsManager() {
   const [currencyCode, setCurrencyCode] = useState(profile.currencyCode || 'USD');
   const [currencySymbol, setCurrencySymbol] = useState(profile.currencySymbol || '$');
   const [fontScale, setAdminFontScale] = useState<FontScale>(normalizeFontScale(profile.fontScale));
+  const [containerMode, setAdminContainerMode] = useState<ContainerMode>(
+    normalizeContainerMode(profile.containerMode)
+  );
 
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileMsg, setProfileMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -44,7 +63,6 @@ export default function ProfileSettingsManager() {
   const [tgBotToken, setTgBotToken] = useState('');
   const [tgHasToken, setTgHasToken] = useState(false);
   const [tgMaskedToken, setTgMaskedToken] = useState('');
-  const [tgShowToken, setTgShowToken] = useState(false);
   const [tgChatId, setTgChatId] = useState('');
   const [tgNotifyContact, setTgNotifyContact] = useState(true);
   const [tgNotifyChat, setTgNotifyChat] = useState(true);
@@ -59,9 +77,9 @@ export default function ProfileSettingsManager() {
   const [psSecretKey, setPsSecretKey] = useState('');
   const [psHasSecret, setPsHasSecret] = useState(false);
   const [psMaskedSecret, setPsMaskedSecret] = useState('');
-  const [psShowSecret, setPsShowSecret] = useState(false);
   const [psLoading, setPsLoading] = useState(true);
   const [psSaving, setPsSaving] = useState(false);
+  const [psFromEnv, setPsFromEnv] = useState(false);
   const [psMsg, setPsMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [btEnabled, setBtEnabled] = useState(false);
@@ -71,21 +89,46 @@ export default function ProfileSettingsManager() {
   const [btInstructions, setBtInstructions] = useState('');
   const [btLoading, setBtLoading] = useState(true);
   const [btSaving, setBtSaving] = useState(false);
+  const [btFromEnv, setBtFromEnv] = useState(false);
   const [btMsg, setBtMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const [goEnabled, setGoEnabled] = useState(false);
+  const [goClientId, setGoClientId] = useState('');
+  const [goClientSecret, setGoClientSecret] = useState('');
+  const [goHasSecret, setGoHasSecret] = useState(false);
+  const [goMaskedSecret, setGoMaskedSecret] = useState('');
+  const [goAdminEmailsText, setGoAdminEmailsText] = useState('');
+  const [goLoading, setGoLoading] = useState(true);
+  const [goSaving, setGoSaving] = useState(false);
+  const [goCopiedCallback, setGoCopiedCallback] = useState(false);
+  const [psCopiedWebhook, setPsCopiedWebhook] = useState(false);
+  const [siteOrigin, setSiteOrigin] = useState('');
+  const [goMsg, setGoMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      setSiteOrigin(window.location.origin);
+    }
+  }, []);
+
+  const goRedirectUri = `${siteOrigin}/api/auth/google/callback`;
+  const psWebhookUrl = `${siteOrigin}/api/paystack/webhook`;
 
   useEffect(() => {
     let active = true;
     (async () => {
       try {
-        const [tgRes, psRes, btRes] = await Promise.all([
+        const [tgRes, psRes, btRes, goRes] = await Promise.all([
           fetch('/api/admin/telegram', { cache: 'no-store' }),
           fetch('/api/admin/paystack', { cache: 'no-store' }),
           fetch('/api/admin/bank', { cache: 'no-store' }),
+          fetch('/api/admin/google', { cache: 'no-store' }),
         ]);
-        const [tgData, psData, btData] = await Promise.all([
+        const [tgData, psData, btData, goData] = await Promise.all([
           tgRes.json().catch(() => null),
           psRes.json().catch(() => null),
           btRes.json().catch(() => null),
+          goRes.json().catch(() => null),
         ]);
         if (!active) return;
 
@@ -103,6 +146,7 @@ export default function ProfileSettingsManager() {
           setPsPublicKey(psData.paystack.publicKey || '');
           setPsHasSecret(Boolean(psData.paystack.hasSecretKey));
           setPsMaskedSecret(psData.paystack.maskedSecretKey || '');
+          setPsFromEnv(Boolean(psData.paystack.fromEnv));
         }
         if (btRes.ok && btData?.success && btData.bank) {
           setBtEnabled(Boolean(btData.bank.enabled));
@@ -110,6 +154,16 @@ export default function ProfileSettingsManager() {
           setBtAccountName(btData.bank.accountName || '');
           setBtAccountNumber(btData.bank.accountNumber || '');
           setBtInstructions(btData.bank.instructions || '');
+          setBtFromEnv(Boolean(btData.bank.fromEnv));
+        }
+        if (goRes.ok && goData?.success && goData.google) {
+          setGoEnabled(Boolean(goData.google.enabled));
+          setGoClientId(goData.google.clientId || '');
+          setGoHasSecret(Boolean(goData.google.hasClientSecret));
+          setGoMaskedSecret(goData.google.maskedClientSecret || '');
+          setGoAdminEmailsText(
+            Array.isArray(goData.google.adminEmails) ? goData.google.adminEmails.join(', ') : ''
+          );
         }
       } catch {
         // Ignore transient load error
@@ -118,6 +172,7 @@ export default function ProfileSettingsManager() {
           setTgLoading(false);
           setPsLoading(false);
           setBtLoading(false);
+          setGoLoading(false);
         }
       }
     })();
@@ -143,6 +198,7 @@ export default function ProfileSettingsManager() {
     setCurrencyCode(profile.currencyCode || 'USD');
     setCurrencySymbol(profile.currencySymbol || '$');
     setAdminFontScale(normalizeFontScale(profile.fontScale));
+    setAdminContainerMode(normalizeContainerMode(profile.containerMode));
   }, [profile]);
 
   const handleSaveProfile = async (e: React.FormEvent) => {
@@ -170,6 +226,7 @@ export default function ProfileSettingsManager() {
           currencyCode,
           currencySymbol,
           fontScale,
+          containerMode,
           skills: skillsText
             .split(',')
             .map(s => s.trim())
@@ -181,6 +238,7 @@ export default function ProfileSettingsManager() {
         setProfileMsg({ type: 'err', text: data.error || 'Failed to save profile.' });
       } else {
         resetFontScale();
+        resetContainerMode();
         await refreshProfile();
         setProfileMsg({ type: 'ok', text: 'Site profile and settings saved.' });
       }
@@ -360,6 +418,68 @@ export default function ProfileSettingsManager() {
       setPsMsg({ type: 'err', text: 'Network error clearing secret key.' });
     } finally {
       setPsSaving(false);
+    }
+  };
+
+  const handleSaveGoogle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setGoSaving(true);
+    setGoMsg(null);
+    try {
+      const res = await fetch('/api/admin/google', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: goEnabled,
+          clientId: goClientId.trim(),
+          clientSecret: goClientSecret.trim(),
+          adminEmailsText: goAdminEmailsText,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setGoMsg({ type: 'err', text: data.error || 'Failed to save Google OAuth settings.' });
+      } else {
+        setGoClientSecret('');
+        setGoHasSecret(Boolean(data.google?.hasClientSecret));
+        setGoMaskedSecret(data.google?.maskedClientSecret || '');
+        if (Array.isArray(data.google?.adminEmails)) {
+          setGoAdminEmailsText(data.google.adminEmails.join(', '));
+        }
+        await refreshAccount();
+        setGoMsg({ type: 'ok', text: 'Google Sign-In settings saved.' });
+      }
+    } catch {
+      setGoMsg({ type: 'err', text: 'Network error saving Google Sign-In settings.' });
+    } finally {
+      setGoSaving(false);
+    }
+  };
+
+  const handleClearGoogleSecret = async () => {
+    setGoSaving(true);
+    setGoMsg(null);
+    try {
+      const res = await fetch('/api/admin/google', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clearSecret: true, enabled: false }),
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setGoClientSecret('');
+        setGoHasSecret(false);
+        setGoMaskedSecret('');
+        setGoEnabled(false);
+        await refreshAccount();
+        setGoMsg({ type: 'ok', text: 'Google Client Secret cleared and Sign-In disabled.' });
+      } else {
+        setGoMsg({ type: 'err', text: data.error || 'Could not clear client secret.' });
+      }
+    } catch {
+      setGoMsg({ type: 'err', text: 'Network error clearing client secret.' });
+    } finally {
+      setGoSaving(false);
     }
   };
 
@@ -592,6 +712,31 @@ export default function ProfileSettingsManager() {
 
           <div>
             <label className="mb-1.5 block text-xs font-medium text-zinc-300">
+              Default Layout Width
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              {CONTAINER_MODE_OPTIONS.map(opt => {
+                const active = containerMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setAdminContainerMode(opt.id)}
+                    className={`rounded-xl border px-3 py-2 text-xs font-semibold transition cursor-pointer ${
+                      active
+                        ? 'border-amber-400 bg-amber-400 text-zinc-950'
+                        : 'border-white/10 bg-zinc-950 text-zinc-300 hover:border-white/25 hover:text-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="sm:col-span-2">
+            <label className="mb-1.5 block text-xs font-medium text-zinc-300">
               Top Announcement Banner (leave blank to hide)
             </label>
             <input
@@ -678,27 +823,17 @@ export default function ProfileSettingsManager() {
                     </button>
                   ) : null}
                 </div>
-                <div className="relative">
-                  <input
-                    type={tgShowToken ? 'text' : 'password'}
-                    value={tgBotToken}
-                    onChange={e => setTgBotToken(e.target.value)}
-                    placeholder={
-                      tgHasToken
-                        ? `Saved (${tgMaskedToken}) — leave blank to keep`
-                        : '123456789:ABCdefGHIjklMNO...'
-                    }
-                    className="w-full rounded-xl border border-white/10 bg-zinc-950 px-3.5 py-2 pr-10 text-sm text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setTgShowToken(v => !v)}
-                    aria-label={tgShowToken ? 'Hide bot token' : 'Show bot token'}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-200 cursor-pointer"
-                  >
-                    {tgShowToken ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                  </button>
-                </div>
+                <PasswordInput
+                  value={tgBotToken}
+                  onChange={e => setTgBotToken(e.target.value)}
+                  toggleLabel="bot token"
+                  placeholder={
+                    tgHasToken
+                      ? `Saved (${tgMaskedToken}) — leave blank to keep`
+                      : '123456789:ABCdefGHIjklMNO...'
+                  }
+                  className="w-full rounded-xl border border-white/10 bg-zinc-950 px-3.5 py-2 text-sm text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                />
               </div>
 
               <div>
@@ -797,9 +932,16 @@ export default function ProfileSettingsManager() {
               <h3 className="font-display text-base font-bold text-zinc-100">
                 Paystack Payment Gateway
               </h3>
+              {psFromEnv ? (
+                <span className="rounded-md border border-emerald-400/30 bg-emerald-400/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                  Active via .env
+                </span>
+              ) : null}
             </div>
             <p className="mt-1 text-xs text-zinc-400">
-              Accept cards, bank transfers, and USSD directly in your shop using your Paystack API keys.
+              {psFromEnv
+                ? 'Currently using PAYSTACK_SECRET_KEY from .env (takes priority). Values below act as Admin fallback when .env is empty.'
+                : 'Accept cards, bank transfers, and USSD directly in your shop. Checked in .env first, then falls back to these Admin settings.'}
             </p>
           </div>
 
@@ -835,27 +977,17 @@ export default function ProfileSettingsManager() {
                     </button>
                   ) : null}
                 </div>
-                <div className="relative">
-                  <input
-                    type={psShowSecret ? 'text' : 'password'}
-                    value={psSecretKey}
-                    onChange={e => setPsSecretKey(e.target.value)}
-                    placeholder={
-                      psHasSecret
-                        ? `Saved (${psMaskedSecret}) — leave blank to keep`
-                        : 'sk_test_... or sk_live_...'
-                    }
-                    className="w-full rounded-xl border border-white/10 bg-zinc-950 px-3.5 py-2 pr-10 text-sm text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setPsShowSecret(v => !v)}
-                    aria-label={psShowSecret ? 'Hide secret key' : 'Show secret key'}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-200 cursor-pointer"
-                  >
-                    {psShowSecret ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                  </button>
-                </div>
+                <PasswordInput
+                  value={psSecretKey}
+                  onChange={e => setPsSecretKey(e.target.value)}
+                  toggleLabel="secret key"
+                  placeholder={
+                    psHasSecret
+                      ? `Saved (${psMaskedSecret}) — leave blank to keep`
+                      : 'sk_test_... or sk_live_...'
+                  }
+                  className="w-full rounded-xl border border-white/10 bg-zinc-950 px-3.5 py-2 text-sm text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-400/60"
+                />
               </div>
 
               <div>
@@ -872,6 +1004,38 @@ export default function ProfileSettingsManager() {
               </div>
             </div>
 
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-zinc-950/80 px-3.5 py-2.5 text-xs">
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium text-zinc-400">
+                  Paystack Webhook URL (dynamic from current site URL)
+                </div>
+                <div className="font-mono-code mt-0.5 truncate text-xs text-amber-300">
+                  {psWebhookUrl}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(psWebhookUrl);
+                  setPsCopiedWebhook(true);
+                  window.setTimeout(() => setPsCopiedWebhook(false), 1800);
+                }}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:bg-white/[0.08] cursor-pointer"
+              >
+                {psCopiedWebhook ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-400" />
+                    <span>Copied</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    <span>Copy URL</span>
+                  </>
+                )}
+              </button>
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.08] pt-4">
               {psMsg ? (
                 <span
@@ -882,8 +1046,8 @@ export default function ProfileSettingsManager() {
                   {psMsg.text}
                 </span>
               ) : (
-                <span className="font-mono-code text-[11px] text-zinc-500">
-                  Webhook URL: /api/paystack/webhook
+                <span className="text-[11px] text-zinc-500">
+                  Callback &amp; webhook URLs adapt automatically to the active domain.
                 </span>
               )}
 
@@ -912,10 +1076,16 @@ export default function ProfileSettingsManager() {
               <h3 className="font-display text-base font-bold text-zinc-100">
                 Direct Bank Transfer Settings
               </h3>
+              {btFromEnv ? (
+                <span className="rounded-md border border-emerald-400/30 bg-emerald-400/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                  Active via .env
+                </span>
+              ) : null}
             </div>
             <p className="mt-1 text-xs text-zinc-400">
-              Offer a fee-free Paystack alternative across Managed Hosting and Shop Checkout with
-              manual verification.
+              {btFromEnv
+                ? 'Currently using BANK_TRANSFER_* from .env (takes priority). Values below act as Admin fallback when .env is empty.'
+                : 'Offer a fee-free Paystack alternative across Managed Hosting and Shop Checkout. Checked in .env first, then falls back to these Admin settings.'}
             </p>
           </div>
 
@@ -1017,6 +1187,162 @@ export default function ProfileSettingsManager() {
         )}
       </form>
 
+      {/* Google OAuth Sign-In Settings */}
+      <form
+        onSubmit={handleSaveGoogle}
+        className="rounded-2xl border border-white/[0.08] bg-zinc-900/60 p-5 sm:p-6"
+      >
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Globe className="h-4 w-4 text-sky-400" />
+              <h3 className="font-display text-base font-bold text-zinc-100">
+                Google Sign-In (OAuth 2.0)
+              </h3>
+            </div>
+            <p className="mt-1 text-xs text-zinc-400">
+              Let customers sign in with Google across Navbar, Shop, Checkout, Hosting, Contact, and
+              Chat — plus optionally allow specific Google emails to access Admin.
+            </p>
+          </div>
+
+          <label className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-200 cursor-pointer">
+            <input
+              type="checkbox"
+              disabled={goLoading}
+              checked={goEnabled}
+              onChange={e => setGoEnabled(e.target.checked)}
+              className="h-4 w-4 accent-sky-400 disabled:opacity-50"
+            />
+            <span>{goEnabled ? 'Enabled' : 'Disabled'}</span>
+          </label>
+        </div>
+
+        {goLoading ? (
+          <p className="text-xs text-zinc-400">Loading Google OAuth settings...</p>
+        ) : (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-zinc-950/80 px-3.5 py-2.5 text-xs">
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium text-zinc-400">
+                  Authorized Redirect URI (add in Google Cloud Console)
+                </div>
+                <div className="font-mono-code mt-0.5 truncate text-xs text-sky-300">
+                  {goRedirectUri}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(goRedirectUri);
+                  setGoCopiedCallback(true);
+                  window.setTimeout(() => setGoCopiedCallback(false), 1800);
+                }}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:bg-white/[0.08] cursor-pointer"
+              >
+                {goCopiedCallback ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-400" />
+                    <span>Copied</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    <span>Copy URI</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-zinc-300">
+                  Google OAuth Client ID
+                </label>
+                <input
+                  type="text"
+                  value={goClientId}
+                  onChange={e => setGoClientId(e.target.value)}
+                  placeholder="1234567890-abc...apps.googleusercontent.com"
+                  className="w-full rounded-xl border border-white/10 bg-zinc-950 px-3.5 py-2 text-sm text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-400/60"
+                />
+              </div>
+
+              <div>
+                <div className="mb-1.5 flex items-center justify-between">
+                  <label className="text-xs font-medium text-zinc-300">
+                    Google OAuth Client Secret
+                  </label>
+                  {goHasSecret ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleClearGoogleSecret()}
+                      disabled={goSaving}
+                      className="text-[11px] text-red-400 hover:text-red-300 cursor-pointer"
+                    >
+                      Clear saved secret
+                    </button>
+                  ) : null}
+                </div>
+                <PasswordInput
+                  value={goClientSecret}
+                  onChange={e => setGoClientSecret(e.target.value)}
+                  toggleLabel="client secret"
+                  placeholder={
+                    goHasSecret
+                      ? `Saved (${goMaskedSecret}) — leave blank to keep`
+                      : 'GOCSPX-...'
+                  }
+                  className="w-full rounded-xl border border-white/10 bg-zinc-950 px-3.5 py-2 text-sm text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-400/60"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-zinc-300">
+                Allowed Admin Google Emails (optional, comma or newline separated)
+              </label>
+              <textarea
+                rows={2}
+                value={goAdminEmailsText}
+                onChange={e => setGoAdminEmailsText(e.target.value)}
+                placeholder="you@gmail.com, co-admin@example.com"
+                className="w-full rounded-xl border border-white/10 bg-zinc-950 px-3.5 py-2 text-sm text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-400/60"
+              />
+              <p className="mt-1 text-[11px] text-zinc-500">
+                Leave blank to allow Google Sign-In for customers only (Admin stays PIN-only). Add
+                your verified Google email(s) to enable Google Sign-In on /admin too.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.08] pt-4">
+              {goMsg ? (
+                <span
+                  className={`text-xs ${
+                    goMsg.type === 'ok' ? 'text-emerald-400' : 'text-red-400'
+                  }`}
+                >
+                  {goMsg.text}
+                </span>
+              ) : (
+                <span className="text-[11px] text-zinc-500">
+                  Uses OAuth 2.0 + PKCE (S256) with httpOnly cookies.
+                </span>
+              )}
+
+              <button
+                type="submit"
+                disabled={goSaving}
+                className="inline-flex items-center gap-2 rounded-xl bg-sky-400 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-sky-300 disabled:opacity-60 cursor-pointer"
+              >
+                <Save className="h-3.5 w-3.5" />
+                <span>{goSaving ? 'Saving...' : 'Save Google OAuth'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </form>
+
       {/* Change Admin PIN */}
       <form
         onSubmit={handleUpdatePin}
@@ -1030,11 +1356,11 @@ export default function ProfileSettingsManager() {
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div>
             <label className="mb-1.5 block text-xs font-medium text-zinc-300">Current PIN</label>
-            <input
-              type="password"
+            <PasswordInput
               required
               value={currentPin}
               onChange={e => setCurrentPin(e.target.value)}
+              toggleLabel="current PIN"
               className="w-full rounded-xl border border-white/10 bg-zinc-950 px-3.5 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
             />
           </div>
@@ -1042,12 +1368,12 @@ export default function ProfileSettingsManager() {
             <label className="mb-1.5 block text-xs font-medium text-zinc-300">
               New PIN (min 6 characters)
             </label>
-            <input
-              type="password"
+            <PasswordInput
               required
               minLength={6}
               value={newPin}
               onChange={e => setNewPin(e.target.value)}
+              toggleLabel="new PIN"
               className="w-full rounded-xl border border-white/10 bg-zinc-950 px-3.5 py-2 text-sm text-zinc-100 outline-none focus:border-amber-400/60"
             />
           </div>

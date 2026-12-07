@@ -1,17 +1,21 @@
 import { NextResponse } from 'next/server';
 import { isAdminAuthenticated } from '@/lib/auth';
-import { getPaystackConfig, updatePaystackConfig } from '@/lib/store';
+import { getStoredPaystackConfig, updatePaystackConfig } from '@/lib/store';
+import { resolvePaystackConfigWithEnv } from '@/lib/data';
 import { maskPaystackKey } from '@/lib/paystack';
 import { safeErrorMessage, verifySameOrigin } from '@/lib/security';
 
 export const dynamic = 'force-dynamic';
 
-function toSafePaystackResponse(cfg: Awaited<ReturnType<typeof getPaystackConfig>>) {
+function toSafePaystackResponse(stored: Awaited<ReturnType<typeof getStoredPaystackConfig>>) {
+  const resolved = resolvePaystackConfigWithEnv(stored);
   return {
-    enabled: cfg.enabled,
-    publicKey: cfg.publicKey,
-    hasSecretKey: Boolean(cfg.secretKey),
-    maskedSecretKey: maskPaystackKey(cfg.secretKey),
+    enabled: stored.enabled,
+    publicKey: stored.publicKey,
+    hasSecretKey: Boolean(stored.secretKey),
+    maskedSecretKey: maskPaystackKey(stored.secretKey),
+    fromEnv: resolved.fromEnv,
+    activeEnabled: Boolean(resolved.config.enabled && resolved.config.secretKey),
   };
 }
 
@@ -20,8 +24,8 @@ export async function GET() {
     if (!(await isAdminAuthenticated())) {
       return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
     }
-    const cfg = await getPaystackConfig();
-    return NextResponse.json({ success: true, paystack: toSafePaystackResponse(cfg) });
+    const stored = await getStoredPaystackConfig();
+    return NextResponse.json({ success: true, paystack: toSafePaystackResponse(stored) });
   } catch (err: unknown) {
     return NextResponse.json(
       { success: false, error: safeErrorMessage(err, 'Failed to load Paystack settings') },
@@ -42,7 +46,7 @@ export async function PUT(request: Request) {
     }
 
     const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
-    const current = await getPaystackConfig();
+    const current = await getStoredPaystackConfig();
 
     const clearSecretKey = Boolean(body?.clearSecretKey);
     const incomingSecret = typeof body?.secretKey === 'string' ? body.secretKey.trim() : '';

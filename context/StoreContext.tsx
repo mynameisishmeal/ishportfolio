@@ -3,15 +3,22 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import {
   CartItem,
+  ContainerMode,
   FontScale,
   Order,
   Product,
   ProjectItem,
   PublicHostUser,
   SiteProfile,
+  ThemeMode,
 } from '@/lib/types';
 import { INITIAL_PRODUCTS, INITIAL_PROFILE, INITIAL_PROJECTS } from '@/lib/data';
-import { getFontScalePx, normalizeFontScale } from '@/lib/format';
+import {
+  getContainerClass,
+  getFontScalePx,
+  normalizeContainerMode,
+  normalizeFontScale,
+} from '@/lib/format';
 import {
   HOST_CACHE_KEY,
   hostAuthHeaders,
@@ -55,6 +62,7 @@ interface StoreContextValue {
   accountUser: PublicHostUser | null;
   shopOrders: Order[];
   paymentConfig: ShopPaymentConfig;
+  googleAuthEnabled: boolean;
   accountLoading: boolean;
   newlyCreatedKey: string | null;
   clearNewlyCreatedKey: () => void;
@@ -65,6 +73,8 @@ interface StoreContextValue {
     accessKey?: string;
   }) => Promise<void>;
   signOutAccount: () => Promise<void>;
+  isAuthModalOpen: boolean;
+  setIsAuthModalOpen: (open: boolean) => void;
 
   currentPage: number;
   pageDirection: 1 | -1;
@@ -73,12 +83,24 @@ interface StoreContextValue {
   fontScale: FontScale;
   setFontScale: (scale: FontScale) => void;
   resetFontScale: () => void;
+
+  containerMode: ContainerMode;
+  containerClass: string;
+  setContainerMode: (mode: ContainerMode) => void;
+  toggleContainerMode: () => void;
+  resetContainerMode: () => void;
+
+  theme: ThemeMode;
+  setTheme: (mode: ThemeMode) => void;
+  toggleTheme: () => void;
 }
 
 const StoreContext = createContext<StoreContextValue | undefined>(undefined);
 const CART_STORAGE_KEY =
   process.env.NEXT_PUBLIC_CART_STORAGE_KEY || 'ish_portfolio_cart_v1';
 const FONT_STORAGE_KEY = 'ish_font_scale_v1';
+const CONTAINER_STORAGE_KEY = 'ish_container_mode_v1';
+const THEME_STORAGE_KEY = 'ish_theme_mode_v2';
 
 const DEFAULT_PAYMENT_CFG: ShopPaymentConfig = {
   paystackEnabled: false,
@@ -92,6 +114,7 @@ interface StoreProviderProps {
   initialProjects?: ProjectItem[];
   initialProducts?: Product[];
   initialPaymentConfig?: ShopPaymentConfig;
+  initialGoogleAuthEnabled?: boolean;
 }
 
 export function StoreProvider({
@@ -100,6 +123,7 @@ export function StoreProvider({
   initialProjects,
   initialProducts,
   initialPaymentConfig,
+  initialGoogleAuthEnabled = false,
 }: StoreProviderProps) {
   const [profile, setProfile] = useState<SiteProfile>(initialProfile || INITIAL_PROFILE);
   const [projects, setProjects] = useState<ProjectItem[]>(initialProjects || INITIAL_PROJECTS);
@@ -116,10 +140,14 @@ export function StoreProvider({
   const [paymentConfig, setPaymentConfig] = useState<ShopPaymentConfig>(
     initialPaymentConfig || DEFAULT_PAYMENT_CFG
   );
+  const [googleAuthEnabled, setGoogleAuthEnabled] = useState<boolean>(initialGoogleAuthEnabled);
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [accountLoading, setAccountLoading] = useState(true);
   const [newlyCreatedKey, setNewlyCreatedKey] = useState<string | null>(null);
 
   const [userFontScale, setUserFontScale] = useState<FontScale | null>(null);
+  const [userContainerMode, setUserContainerMode] = useState<ContainerMode | null>(null);
+  const [theme, setThemeState] = useState<ThemeMode>('light');
   const [pageState, setPageState] = useState<{ index: number; direction: 1 | -1 }>({
     index: 0,
     direction: 1,
@@ -177,7 +205,7 @@ export function StoreProvider({
     }
   }, []);
 
-  const fontScale: FontScale = userFontScale ?? normalizeFontScale(profile.fontScale);
+  const fontScale: FontScale = userFontScale ?? 'medium';
 
   useEffect(() => {
     if (typeof document !== 'undefined') {
@@ -203,6 +231,81 @@ export function StoreProvider({
       // ignore storage errors
     }
   }, []);
+
+  // Hydrate visitor container width override (container vs fluid)
+  useEffect(() => {
+    try {
+      const savedMode = localStorage.getItem(CONTAINER_STORAGE_KEY);
+      if (savedMode === 'container' || savedMode === 'fluid') {
+        setUserContainerMode(savedMode);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const containerMode: ContainerMode =
+    userContainerMode ?? normalizeContainerMode(profile.containerMode);
+  const containerClass = getContainerClass(containerMode);
+
+  const setContainerMode = useCallback((mode: ContainerMode) => {
+    const clean = normalizeContainerMode(mode);
+    setUserContainerMode(clean);
+    try {
+      localStorage.setItem(CONTAINER_STORAGE_KEY, clean);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const toggleContainerMode = useCallback(() => {
+    setContainerMode(containerMode === 'fluid' ? 'container' : 'fluid');
+  }, [containerMode, setContainerMode]);
+
+  const resetContainerMode = useCallback(() => {
+    setUserContainerMode(null);
+    try {
+      localStorage.removeItem(CONTAINER_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  // Hydrate theme preference (dark / light) and sync data-theme attribute
+  useEffect(() => {
+    try {
+      const savedTheme = localStorage.getItem(THEME_STORAGE_KEY);
+      if (savedTheme === 'light' || savedTheme === 'dark') {
+        setThemeState(savedTheme);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.dataset.theme = theme;
+      const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+      if (meta) {
+        meta.content = theme === 'light' ? '#e9eaee' : '#000000';
+      }
+    }
+  }, [theme]);
+
+  const setTheme = useCallback((mode: ThemeMode) => {
+    const clean: ThemeMode = mode === 'light' ? 'light' : 'dark';
+    setThemeState(clean);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, clean);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    setTheme(theme === 'light' ? 'dark' : 'light');
+  }, [theme, setTheme]);
 
   // Hydrate cart from localStorage
   useEffect(() => {
@@ -247,6 +350,9 @@ export function StoreProvider({
             bankTransferEnabled: Boolean(data.payment.bankTransferEnabled),
             bankTransfer: data.payment.bankTransfer ?? null,
           });
+        }
+        if (data.auth && typeof data.auth.googleEnabled === 'boolean') {
+          setGoogleAuthEnabled(data.auth.googleEnabled);
         }
         if (!nextUser) {
           writeStoredHostToken(null);
@@ -430,18 +536,29 @@ export function StoreProvider({
         accountUser,
         shopOrders,
         paymentConfig,
+        googleAuthEnabled,
         accountLoading,
         newlyCreatedKey,
         clearNewlyCreatedKey,
         refreshAccount,
         applyAuthSession,
         signOutAccount,
+        isAuthModalOpen,
+        setIsAuthModalOpen,
         currentPage,
         pageDirection,
         goToPage,
         fontScale,
         setFontScale,
         resetFontScale,
+        containerMode,
+        containerClass,
+        setContainerMode,
+        toggleContainerMode,
+        resetContainerMode,
+        theme,
+        setTheme,
+        toggleTheme,
       }}
     >
       {children}

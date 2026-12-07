@@ -1,15 +1,17 @@
 import { NextResponse } from 'next/server';
 import {
+  countPendingOrdersByUser,
   createOrder,
   getBankTransferConfig,
   getOrderByPaymentReference,
   getOrders,
+  rollbackOrderAndStock,
 } from '@/lib/store';
 import { generateNarrationCode } from '@/lib/format';
 import { isAdminAuthenticated } from '@/lib/auth';
 import { getAuthenticatedHostUser } from '@/lib/host-auth';
 import {
-  checkRateLimit,
+  checkPersistentRateLimit,
   detectBotPayload,
   getClientIp,
   rateLimitHeaders,
@@ -18,6 +20,8 @@ import { notifyOrderToTelegram } from '@/lib/telegram';
 import { safeErrorMessage, verifySameOrigin } from '@/lib/security';
 
 export const dynamic = 'force-dynamic';
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export async function GET() {
   try {
@@ -53,7 +57,7 @@ export async function POST(request: Request) {
     }
 
     const ip = getClientIp(request);
-    const rate = checkRateLimit({
+    const rate = await checkPersistentRateLimit({
       namespace: 'orders-ip',
       key: `${ip}:${user.id}`,
       maxRequests: 8,
@@ -79,8 +83,8 @@ export async function POST(request: Request) {
     const items = Array.isArray(body?.items) ? body.items : [];
     const customerName =
       (typeof body?.customerName === 'string' ? body.customerName.trim() : '') || user.name;
-    const customerEmail =
-      (typeof body?.customerEmail === 'string' ? body.customerEmail.trim() : '') || user.email;
+    const rawEmail = typeof body?.customerEmail === 'string' ? body.customerEmail.trim() : '';
+    const customerEmail = rawEmail && EMAIL_PATTERN.test(rawEmail) ? rawEmail : user.email;
     const paymentMethod =
       typeof body?.paymentMethod === 'string' ? body.paymentMethod.trim() : 'Bank Transfer';
     const notes = typeof body?.notes === 'string' ? body.notes.trim() : '';
@@ -94,6 +98,20 @@ export async function POST(request: Request) {
         { success: false, error: 'Please select between 1 and 50 items to order.' },
         { status: 400, headers: rlHeaders }
       );
+    }
+
+    const sanitizedItems: { productId: string; quantity: number }[] = [];
+    for (const rawItem of items) {
+      const rec = rawItem as { productId?: unknown; quantity?: unknown };
+      const pid = typeof rec?.productId === 'string' ? rec.productId.trim() : '';
+      const qty = Number(rec?.quantity);
+      if (!pid || !Number.isInteger(qty) || qty < 1 || qty > 99) {
+        return NextResponse.json(
+          { success: false, error: 'Each item must have a valid product and integer quantity (1-99).' },
+          { status: 400, headers: rlHeaders }
+        );
+      }
+      sanitizedItems.push({ productId: pid, quantity: qty });
     }
 
     if (paymentMethod !== 'Bank Transfer') {
@@ -118,7 +136,21 @@ export async function POST(request: Request) {
       );
     }
 
-    const validFormat = /^[A-Z0-9-]{6,32}$/.test(rawRef);
+    // Prevent fake unpaid bank-transfer spam & inventory hoarding
+    const pendingBankOrders = await countPendingOrdersByUser(user.id, 'Bank Transfer');
+    if (pendingBankOrders >= 3) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            'You already have 3 unpaid Bank Transfer orders awaiting verification. Please wait for confirmation before submitting another.',
+        },
+        { status: 429, headers: rlHeaders }
+      );
+    }
+
+    // Strictly enforce OBT- prefix so Bank Transfer orders can never collide with Paystack (PSK-/HPSK-) references
+    const validFormat = /^OBT-[A-Z0-9]{6,10}$/.test(rawRef);
     let paymentReference = validFormat ? rawRef : generateNarrationCode('OBT');
     if (validFormat && (await getOrderByPaymentReference(paymentReference))) {
       return NextResponse.json(
@@ -136,10 +168,7 @@ export async function POST(request: Request) {
     const result = await createOrder({
       userId: user.id,
       keyHint: user.keyHint,
-      items: items.map((i: { productId: string; quantity: number }) => ({
-        productId: String(i.productId),
-        quantity: Number(i.quantity) || 1,
-      })),
+      items: sanitizedItems,
       paymentMethod: 'Bank Transfer',
       paymentStatus: 'pending',
       paymentReference,
@@ -151,7 +180,15 @@ export async function POST(request: Request) {
     if (result.error || !result.order) {
       return NextResponse.json(
         { success: false, error: result.error || 'Could not create order.' },
-        { status: 400 }
+        { status: result.error?.includes('Duplicate') ? 409 : 400, headers: rlHeaders }
+      );
+    }
+
+    if (result.order.total <= 0) {
+      await rollbackOrderAndStock(result.order.id);
+      return NextResponse.json(
+        { success: false, error: 'Order total must be greater than zero for Bank Transfer.' },
+        { status: 400, headers: rlHeaders }
       );
     }
 

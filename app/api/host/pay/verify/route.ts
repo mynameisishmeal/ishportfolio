@@ -5,14 +5,14 @@ import {
   getPaystackConfig,
   markHostingPaidByReference,
 } from '@/lib/store';
-import { verifyPaystackTransaction } from '@/lib/paystack';
+import { validateVerifiedPaystackTx, verifyPaystackTransaction } from '@/lib/paystack';
 import { checkPersistentRateLimit, getClientIp, rateLimitHeaders } from '@/lib/rate-limit';
 import { notifyHostPaidToTelegram } from '@/lib/telegram';
 import { safeErrorMessage } from '@/lib/security';
 
 export const dynamic = 'force-dynamic';
 
-const REF_PATTERN = /^[a-zA-Z0-9_-]{6,100}$/;
+const REF_PATTERN = /^HPSK-[A-Z0-9_-]{6,80}$/;
 
 export async function GET(request: Request) {
   try {
@@ -49,26 +49,29 @@ export async function GET(request: Request) {
     }
 
     const existing = await getHostingRequestByPaymentReference(reference);
-    if (!existing || existing.userId !== user.id) {
+    if (!existing || existing.userId !== user.id || existing.paymentMethod !== 'Paystack') {
       return NextResponse.json(
         { success: false, error: 'Hosting request not found.' },
-        { status: 404 }
+        { status: 404, headers: rlHeaders }
       );
     }
 
     if (existing.paymentStatus === 'paid') {
-      return NextResponse.json({
-        success: true,
-        verified: true,
-        request: existing,
-      });
+      return NextResponse.json(
+        {
+          success: true,
+          verified: true,
+          request: existing,
+        },
+        { headers: rlHeaders }
+      );
     }
 
     const cfg = await getPaystackConfig();
     if (!cfg.secretKey) {
       return NextResponse.json(
         { success: false, error: 'Paystack Secret Key is not configured.' },
-        { status: 500 }
+        { status: 500, headers: rlHeaders }
       );
     }
 
@@ -80,32 +83,40 @@ export async function GET(request: Request) {
     if (!verification.ok || !verification.data) {
       return NextResponse.json(
         { success: false, error: verification.error || 'Could not verify Paystack payment.' },
-        { status: 400 }
+        { status: 400, headers: rlHeaders }
       );
     }
 
     const tx = verification.data;
     const expectedMinor = Math.round(existing.amount * 100);
-    const currencyMatches =
-      tx.currency.toUpperCase() === (existing.currencyCode || 'NGN').toUpperCase();
+    const check = validateVerifiedPaystackTx(tx, {
+      kind: 'zip_hosting',
+      recordId: existing.id,
+      userId: existing.userId,
+      reference: existing.paymentReference || reference,
+      expectedMinor,
+      currencyCode: existing.currencyCode || 'NGN',
+      secretKey: cfg.secretKey,
+    });
 
-    if (
-      tx.status !== 'success' ||
-      tx.reference !== existing.paymentReference ||
-      tx.amount < expectedMinor ||
-      !currencyMatches
-    ) {
+    if (!check.valid) {
       return NextResponse.json(
         {
           success: false,
           verified: false,
-          error: `Hosting payment was not completed (${tx.status || 'unverified'}).`,
+          error: check.reason || 'Hosting payment verification failed.',
         },
-        { status: 400 }
+        { status: 400, headers: rlHeaders }
       );
     }
 
-    const result = await markHostingPaidByReference(reference);
+    const result = await markHostingPaidByReference(reference, tx.id);
+    if (result.error) {
+      return NextResponse.json(
+        { success: false, verified: false, error: result.error },
+        { status: 409, headers: rlHeaders }
+      );
+    }
     const finalRequest = result.request ?? existing;
 
     if (result.newlyPaid) {
