@@ -210,6 +210,7 @@ export async function callHostAgent<T = unknown>(
         ok: false,
         configured: true,
         status: res.status,
+        data: json || undefined,
         error: json?.error || `Host agent returned HTTP ${res.status}.`,
       };
     }

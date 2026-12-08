@@ -501,23 +501,39 @@ function parseZipEntries(bytes: Uint8Array): {
 
     const nameBytes = bytes.subarray(cursor + 46, cursor + 46 + nameLen);
     const name = decoder.decode(nameBytes);
-    fileNames.push(name);
 
     if (isUnsafeZipPath(name)) unsafePaths.push(name);
 
-    const creatorOs = versionMadeBy >> 8;
-    const unixMode = (externalAttr >>> 16) & S_IFMT;
-    if ((creatorOs === 3 || creatorOs === 19 || unixMode !== 0) && unixMode === S_IFLNK) {
-      symlinkEntries.push(name);
-    }
-
     const norm = name.replace(/\\/g, '/');
-    if (!norm.endsWith('/') && !norm.startsWith('__MACOSX/') && !norm.endsWith('/.DS_Store') && norm !== '.DS_Store') {
-      rawMetas.push({ rawPath: norm, compressionMethod, compressedSize, uncompressedSize, localHeaderOffset });
-    }
+    const pathParts = norm.split('/').filter(Boolean);
+    const isIgnoredArtifact = pathParts.some(
+      p =>
+        p === '__MACOSX' ||
+        p === 'node_modules' ||
+        p === '.next' ||
+        p === '.git' ||
+        p === '.venv' ||
+        p === 'venv' ||
+        p === '__pycache__' ||
+        p === '.cache'
+    );
 
-    totalCompressedBytes += compressedSize;
-    totalUncompressedBytes += uncompressedSize;
+    if (!isIgnoredArtifact) {
+      fileNames.push(name);
+
+      const creatorOs = versionMadeBy >> 8;
+      const unixMode = (externalAttr >>> 16) & S_IFMT;
+      if ((creatorOs === 3 || creatorOs === 19 || unixMode !== 0) && unixMode === S_IFLNK) {
+        symlinkEntries.push(name);
+      }
+
+      if (!norm.endsWith('/') && !norm.endsWith('/.DS_Store') && norm !== '.DS_Store') {
+        rawMetas.push({ rawPath: norm, compressionMethod, compressedSize, uncompressedSize, localHeaderOffset });
+      }
+
+      totalCompressedBytes += compressedSize;
+      totalUncompressedBytes += uncompressedSize;
+    }
     cursor += 46 + nameLen + extraLen + commentLen;
   }
 

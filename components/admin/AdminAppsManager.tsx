@@ -132,8 +132,15 @@ export default function AdminAppsManager() {
   const [redeployFiles, setRedeployFiles] = useState<Record<string, File | null>>({});
 
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [outputModal, setOutputModal] = useState<{ title: string; text: string } | null>(null);
+  const [outputModal, setOutputModal] = useState<{
+    title: string;
+    text: string;
+    live?: boolean;
+    stage?: string;
+    status?: 'running' | 'done' | 'failed';
+  } | null>(null);
 
   const [kopiZip, setKopiZip] = useState<File | null>(null);
   const [mailboxZip, setMailboxZip] = useState<File | null>(null);
@@ -190,6 +197,158 @@ export default function AdminAppsManager() {
     void loadApps(false);
   }, [loadApps]);
 
+  const readApiJson = async (res: Response): Promise<Record<string, unknown> | null> => {
+    const raw = await res.text().catch(() => '');
+    if (!raw) {
+      return res.ok
+        ? null
+        : { success: false, error: `Server returned empty HTTP ${res.status} response.` };
+    }
+    try {
+      return JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      const compact = raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 220);
+      if (res.status === 413) {
+        return {
+          success: false,
+          error: 'HTTP 413 Payload Too Large — request exceeded host body limit.',
+        };
+      }
+      if (res.status === 504 || res.status === 524) {
+        return {
+          success: false,
+          error: `HTTP ${res.status} Gateway Timeout — build exceeded proxy wait window.`,
+        };
+      }
+      return {
+        success: false,
+        error: `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}${compact ? `: ${compact}` : ''}`,
+      };
+    }
+  };
+
+  const uploadZipInChunks = async (
+    file: File
+  ): Promise<{ ok: true; uploadId: string } | { ok: false; error: string }> => {
+    const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB raw binary chunk (fits safely under Vercel's 4.5 MB limit)
+    if (file.size <= 0 || file.size > 100 * 1024 * 1024) {
+      return { ok: false, error: 'ZIP file must be between 1 byte and 100 MB.' };
+    }
+    const rand = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+    const uploadId = `adm_${rand}`.slice(0, 48);
+    const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+
+    for (let i = 0; i < totalChunks; i++) {
+      const start = i * CHUNK_SIZE;
+      const end = Math.min(file.size, start + CHUNK_SIZE);
+      const pct = Math.round(((i + 1) / totalChunks) * 100);
+      setUploadProgress(
+        totalChunks > 1
+          ? `Uploading ${pct}% (${i + 1}/${totalChunks})...`
+          : 'Uploading ZIP...'
+      );
+
+      const form = new FormData();
+      form.append('mode', 'upload_chunk');
+      form.append('uploadId', uploadId);
+      form.append('chunkIndex', String(i));
+      form.append('totalChunks', String(totalChunks));
+      form.append('chunk', file.slice(start, end), `${file.name}.part${i}`);
+
+      const res = await fetch('/api/admin/apps', { method: 'POST', body: form });
+      const data = await readApiJson(res);
+      if (!res.ok || !data?.success) {
+        setUploadProgress(null);
+        return {
+          ok: false,
+          error:
+            typeof data?.error === 'string'
+              ? data.error
+              : `Upload failed on chunk ${i + 1}/${totalChunks} (HTTP ${res.status}).`,
+        };
+      }
+    }
+
+    setUploadProgress(null);
+    return { ok: true, uploadId };
+  };
+
+  const pollBuildJob = async (
+    jobId: string,
+    title: string
+  ): Promise<{ ok: boolean; message?: string; error?: string }> => {
+    setOutputModal({
+      title,
+      text: 'Connected to Ubuntu build runner — streaming live output...\n',
+      live: true,
+      stage: 'starting',
+      status: 'running',
+    });
+
+    const maxAttempts = 360; // up to 12 minutes @ 2s interval
+    let transientErrors = 0;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      await new Promise(r => setTimeout(r, attempt === 0 ? 900 : 2000));
+      try {
+        const res = await fetch(`/api/admin/apps?jobId=${encodeURIComponent(jobId)}`, {
+          cache: 'no-store',
+        });
+        const data = await readApiJson(res);
+        if (!res.ok || !data?.success || !data.job || typeof data.job !== 'object') {
+          transientErrors++;
+          if (transientErrors >= 5 || res.status === 404 || res.status === 401) {
+            const errMsg =
+              typeof data?.error === 'string'
+                ? data.error
+                : `Lost connection to build job (HTTP ${res.status}).`;
+            setOutputModal(prev =>
+              prev ? { ...prev, live: false, status: 'failed', stage: 'failed' } : null
+            );
+            return { ok: false, error: errMsg };
+          }
+          continue;
+        }
+        transientErrors = 0;
+        const job = data.job as {
+          status: 'running' | 'done' | 'failed';
+          stage?: string;
+          message?: string;
+          error?: string;
+          log?: string;
+        };
+
+        setOutputModal({
+          title,
+          text: job.log || 'Build running on Ubuntu...',
+          live: job.status === 'running',
+          stage: job.stage || job.status,
+          status: job.status,
+        });
+
+        if (job.status === 'done') {
+          return { ok: true, message: job.message || `${title} completed!` };
+        }
+        if (job.status === 'failed') {
+          return { ok: false, error: job.error || `${title} failed.` };
+        }
+      } catch {
+        transientErrors++;
+        if (transientErrors >= 5) {
+          setOutputModal(prev =>
+            prev ? { ...prev, live: false, status: 'failed', stage: 'failed' } : null
+          );
+          return { ok: false, error: 'Network error polling Ubuntu build progress.' };
+        }
+      }
+    }
+
+    setOutputModal(prev =>
+      prev ? { ...prev, live: false, status: 'failed', stage: 'timeout' } : null
+    );
+    return { ok: false, error: 'Build job still running after 12 minutes — check container logs.' };
+  };
+
   const runAction = async (
     key: string,
     payload: Record<string, unknown>,
@@ -204,12 +363,27 @@ export default function AdminAppsManager() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json().catch(() => null);
+      const data = await readApiJson(res);
       if (!res.ok || !data?.success) {
-        setFeedback({ type: 'err', text: data?.error || 'Action failed.' });
-        if (data?.output) {
-          setOutputModal({ title: opts?.modalTitle || 'Error Output', text: data.output });
+        setFeedback({
+          type: 'err',
+          text: typeof data?.error === 'string' ? data.error : 'Action failed.',
+        });
+        if (typeof data?.output === 'string' && data.output) {
+          setOutputModal({
+            title: opts?.modalTitle || 'Error Output',
+            text: data.output,
+            status: 'failed',
+          });
         }
+      } else if (data.async && typeof data.jobId === 'string') {
+        const result = await pollBuildJob(data.jobId, opts?.modalTitle || 'Ubuntu Build Output');
+        if (result.ok) {
+          setFeedback({ type: 'ok', text: result.message || 'Build completed!' });
+        } else {
+          setFeedback({ type: 'err', text: result.error || 'Build failed.' });
+        }
+        await loadApps(true);
       } else {
         if (typeof data.logs === 'string') {
           setOutputModal({
@@ -217,17 +391,25 @@ export default function AdminAppsManager() {
             text: data.logs || '(No log lines returned)',
           });
         } else if (typeof data.exitIp === 'string') {
-          const loc = data.geo?.locationLabel
-            ? ` — ${data.geo.locationLabel}${data.geo.isp ? ` · ${data.geo.isp}` : ''}`
+          const geo = data.geo as GeoIpBadge | undefined;
+          const loc = geo?.locationLabel
+            ? ` — ${geo.locationLabel}${geo.isp ? ` · ${geo.isp}` : ''}`
             : '';
           setFeedback({
             type: 'ok',
-            text: `Verified live egress for ${data.containerName}: ${data.exitIp}${loc}`,
+            text: `Verified live egress for ${String(data.containerName || '')}: ${data.exitIp}${loc}`,
           });
         } else {
-          setFeedback({ type: 'ok', text: data.message || 'Action completed.' });
-          if (data.output) {
-            setOutputModal({ title: opts?.modalTitle || 'Build Output', text: data.output });
+          setFeedback({
+            type: 'ok',
+            text: typeof data.message === 'string' ? data.message : 'Action completed.',
+          });
+          if (typeof data.output === 'string' && data.output) {
+            setOutputModal({
+              title: opts?.modalTitle || 'Build Output',
+              text: data.output,
+              status: 'done',
+            });
           }
         }
         if (payload.action !== 'logs') {
@@ -261,36 +443,52 @@ export default function AdminAppsManager() {
     setBusyKey('deploy-new-admin');
     setFeedback(null);
     try {
-      const form = new FormData();
-      form.append('appId', 'new_custom');
-      form.append('name', newAppName.trim() || newAppZip.name.replace(/\.zip$/i, ''));
-      if (fullHostname) form.append('hostname', fullHostname);
-      if (newVpnProfile) form.append('vpnProfile', newVpnProfile);
-      form.append('file', newAppZip);
+      const uploaded = await uploadZipInChunks(newAppZip);
+      if (!uploaded.ok) {
+        setFeedback({ type: 'err', text: uploaded.error });
+        return;
+      }
 
-      const res = await fetch('/api/admin/apps', { method: 'POST', body: form });
-      const data = await res.json().catch(() => null);
-      if (!res.ok || !data?.success) {
-        setFeedback({ type: 'err', text: data?.error || 'Could not deploy Admin app.' });
-        if (data?.output) {
-          setOutputModal({ title: 'Admin App Build Failed', text: data.output });
-        }
-      } else {
-        setFeedback({ type: 'ok', text: data.message || 'Deployed Admin app!' });
+      const appName = newAppName.trim() || newAppZip.name.replace(/\.zip$/i, '');
+      const res = await fetch('/api/admin/apps', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          appId: 'new_custom',
+          action: 'start_custom_deploy',
+          uploadId: uploaded.uploadId,
+          fileName: newAppZip.name,
+          name: appName,
+          hostname: fullHostname,
+          vpnProfile: newVpnProfile,
+        }),
+      });
+      const data = await readApiJson(res);
+      if (!res.ok || !data?.success || typeof data.jobId !== 'string') {
+        setFeedback({
+          type: 'err',
+          text: typeof data?.error === 'string' ? data.error : 'Could not start Admin app deploy.',
+        });
+        return;
+      }
+
+      const result = await pollBuildJob(data.jobId, `Deploy ${appName}`);
+      if (result.ok) {
+        setFeedback({ type: 'ok', text: result.message || `Deployed "${appName}"!` });
         setNewAppName('');
         setNewSubdomain('');
         setNewVpnProfile('');
         setNewAppZip(null);
         setNewAppScan(null);
         setShowDeployForm(false);
-        if (data.output) {
-          setOutputModal({ title: `Build Log: ${data.app?.name || 'Admin App'}`, text: data.output });
-        }
-        await loadApps(true);
+      } else {
+        setFeedback({ type: 'err', text: result.error || `Failed deploying "${appName}".` });
       }
+      await loadApps(true);
     } catch {
       setFeedback({ type: 'err', text: 'Network error deploying Admin app.' });
     } finally {
+      setUploadProgress(null);
       setBusyKey(null);
     }
   };
@@ -302,27 +500,49 @@ export default function AdminAppsManager() {
     setBusyKey(`redeploy-${app.id}`);
     setFeedback(null);
     try {
-      const form = new FormData();
-      form.append('appId', 'custom');
-      form.append('deployedAppId', app.id);
-      form.append('name', app.name);
-      form.append('slug', app.slug);
-      if (app.hostname) form.append('hostname', app.hostname);
-      if (app.vpnProfile) form.append('vpnProfile', app.vpnProfile);
-      form.append('file', file);
-
-      const res = await fetch('/api/admin/apps', { method: 'POST', body: form });
-      const data = await res.json().catch(() => null);
-      if (!res.ok || !data?.success) {
-        setFeedback({ type: 'err', text: data?.error || `Failed to update ${app.name}.` });
-        if (data?.output) setOutputModal({ title: `${app.name} Update Failed`, text: data.output });
-      } else {
-        setFeedback({ type: 'ok', text: data.message || `Updated ${app.name}!` });
-        setRedeployFiles(prev => ({ ...prev, [app.id]: null }));
-        if (data.output) setOutputModal({ title: `${app.name} Build Log`, text: data.output });
-        await loadApps(true);
+      const uploaded = await uploadZipInChunks(file);
+      if (!uploaded.ok) {
+        setFeedback({ type: 'err', text: uploaded.error });
+        return;
       }
+
+      const res = await fetch('/api/admin/apps', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          appId: 'custom',
+          action: 'start_custom_deploy',
+          uploadId: uploaded.uploadId,
+          fileName: file.name,
+          deployedAppId: app.id,
+          name: app.name,
+          slug: app.slug,
+          hostname: app.hostname || '',
+          vpnProfile: app.vpnProfile || '',
+        }),
+      });
+      const data = await readApiJson(res);
+      if (!res.ok || !data?.success || typeof data.jobId !== 'string') {
+        setFeedback({
+          type: 'err',
+          text:
+            typeof data?.error === 'string' ? data.error : `Failed to start update for ${app.name}.`,
+        });
+        return;
+      }
+
+      const result = await pollBuildJob(data.jobId, `Update ${app.name}`);
+      if (result.ok) {
+        setFeedback({ type: 'ok', text: result.message || `Updated "${app.name}"!` });
+        setRedeployFiles(prev => ({ ...prev, [app.id]: null }));
+      } else {
+        setFeedback({ type: 'err', text: result.error || `Failed to update ${app.name}.` });
+      }
+      await loadApps(true);
+    } catch {
+      setFeedback({ type: 'err', text: `Network error updating ${app.name}.` });
     } finally {
+      setUploadProgress(null);
       setBusyKey(null);
     }
   };
@@ -331,7 +551,7 @@ export default function AdminAppsManager() {
     if (!file) return;
     if (
       !confirm(
-        `Upload "${file.name}" to update ${appId}? Existing .env files, data/, logs/, and backups/ are preserved automatically, then the app will rebuild and restart.`
+        `Upload "${file.name}" (${(file.size / (1024 * 1024)).toFixed(2)} MB) to update ${appId}? Existing .env files, data/, logs/, and backups/ are preserved automatically, then the app will rebuild and restart.`
       )
     ) {
       return;
@@ -340,32 +560,44 @@ export default function AdminAppsManager() {
     setBusyKey(`${appId}-zip`);
     setFeedback(null);
     try {
-      const form = new FormData();
-      form.append('appId', appId);
-      form.append('file', file);
+      const uploaded = await uploadZipInChunks(file);
+      if (!uploaded.ok) {
+        setFeedback({ type: 'err', text: uploaded.error });
+        return;
+      }
 
       const res = await fetch('/api/admin/apps', {
         method: 'POST',
-        body: form,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          appId,
+          action: 'start_zip_update',
+          uploadId: uploaded.uploadId,
+          fileName: file.name,
+        }),
       });
-      const data = await res.json().catch(() => null);
-      if (!res.ok || !data?.success) {
-        setFeedback({ type: 'err', text: data?.error || `Failed to update ${appId}.` });
-        if (data?.output) {
-          setOutputModal({ title: `${appId} Update Failed`, text: data.output });
-        }
-      } else {
-        setFeedback({ type: 'ok', text: data.message || `${appId} updated & restarted!` });
+      const data = await readApiJson(res);
+      if (!res.ok || !data?.success || typeof data.jobId !== 'string') {
+        setFeedback({
+          type: 'err',
+          text: typeof data?.error === 'string' ? data.error : `Failed to update ${appId}.`,
+        });
+        return;
+      }
+
+      const result = await pollBuildJob(data.jobId, `${appId} Build & Update`);
+      if (result.ok) {
+        setFeedback({ type: 'ok', text: result.message || `${appId} updated & restarted!` });
         if (appId === 'kopi') setKopiZip(null);
         else setMailboxZip(null);
-        if (data.output) {
-          setOutputModal({ title: `${appId} Build & Update Log`, text: data.output });
-        }
-        await loadApps(true);
+      } else {
+        setFeedback({ type: 'err', text: result.error || `Failed to update ${appId}.` });
       }
+      await loadApps(true);
     } catch {
       setFeedback({ type: 'err', text: `Network error uploading update for ${appId}.` });
     } finally {
+      setUploadProgress(null);
       setBusyKey(null);
     }
   };
@@ -578,7 +810,11 @@ export default function AdminAppsManager() {
                   className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-45 cursor-pointer"
                 >
                   <Hammer className="h-3.5 w-3.5" />
-                  <span>{busyKey === 'deploy-new-admin' ? 'Building & Deploying...' : 'Deploy Admin App'}</span>
+                  <span>
+                    {busyKey === 'deploy-new-admin'
+                      ? uploadProgress || 'Building & Deploying...'
+                      : 'Deploy Admin App'}
+                  </span>
                 </button>
               </div>
 
@@ -788,7 +1024,9 @@ export default function AdminAppsManager() {
                       onClick={() => void handleRedeployCustomApp(app)}
                       className="rounded-lg bg-amber-400 px-3 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-40 cursor-pointer"
                     >
-                      {busyKey === `redeploy-${app.id}` ? 'Rebuilding...' : 'Upload & Rebuild'}
+                      {busyKey === `redeploy-${app.id}`
+                        ? uploadProgress || 'Rebuilding...'
+                        : 'Upload & Rebuild'}
                     </button>
                   </div>
                 </div>
@@ -948,7 +1186,9 @@ export default function AdminAppsManager() {
                   onClick={() => void handleZipUpdate('kopi', kopiZip)}
                   className="rounded-lg bg-amber-400 px-3 py-1.5 text-[11px] font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-40 cursor-pointer"
                 >
-                  {busyKey === 'kopi-zip' ? 'Updating & Building...' : 'Upload ZIP & Update'}
+                  {busyKey === 'kopi-zip'
+                    ? uploadProgress || 'Building & Updating...'
+                    : 'Upload ZIP & Update'}
                 </button>
               </div>
             </div>
@@ -1229,7 +1469,7 @@ export default function AdminAppsManager() {
                 className="rounded-lg bg-amber-400 px-3 py-1.5 text-[11px] font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-40 cursor-pointer"
               >
                 {busyKey === 'mailbox-scanner-zip'
-                  ? 'Building Image...'
+                  ? uploadProgress || 'Building Image...'
                   : 'Upload ZIP & Rebuild'}
               </button>
             </div>
@@ -1448,7 +1688,7 @@ export default function AdminAppsManager() {
         </div>
       )}
 
-      {/* Output / Logs Modal (High-contrast dark terminal in both Light and Dark mode) */}
+      {/* Output / Live Build Console Modal (High-contrast dark terminal in both Light and Dark mode) */}
       {outputModal ? (
         <div
           data-modal-open="true"
@@ -1456,9 +1696,23 @@ export default function AdminAppsManager() {
         >
           <div className="w-full max-w-3xl overflow-hidden rounded-2xl border border-white/15 bg-[#0c0d10] shadow-2xl">
             <div className="flex items-center justify-between border-b border-white/10 bg-[#14161b] px-4 py-3">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Terminal className="h-4 w-4 text-[#fbbf24]" />
                 <h4 className="text-xs font-bold text-[#f5f5f7]">{outputModal.title}</h4>
+                {outputModal.status === 'running' ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-[#fbbf24]/15 px-2 py-0.5 text-[10px] font-semibold text-[#fbbf24]">
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#fbbf24]" />
+                    <span>{outputModal.stage ? `Live · ${outputModal.stage}` : 'Building...'}</span>
+                  </span>
+                ) : outputModal.status === 'done' ? (
+                  <span className="rounded-full bg-[#10b981]/20 px-2 py-0.5 text-[10px] font-semibold text-[#34d399]">
+                    Completed
+                  </span>
+                ) : outputModal.status === 'failed' ? (
+                  <span className="rounded-full bg-[#f43f5e]/20 px-2 py-0.5 text-[10px] font-semibold text-[#fb7185]">
+                    Failed
+                  </span>
+                ) : null}
               </div>
               <button
                 type="button"

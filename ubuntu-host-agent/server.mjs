@@ -28,7 +28,12 @@ const ROUTER_PORT = Number(process.env.HOST_ROUTER_PORT || 4191);
 const AUTH_TOKEN = (process.env.HOST_AGENT_TOKEN || '').trim();
 const SIGNING_SECRET = (process.env.HOST_AGENT_SECRET || '').trim();
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_CHUNK_BODY_BYTES = 10 * 1024 * 1024; // 10 MB for a <= 6 MB base64 chunk
 const MAX_DEPLOY_BODY_BYTES = 72 * 1024 * 1024; // 72 MB for up to 50 MB base64 ZIP
+const MAX_CHUNKED_ZIP_BYTES = 100 * 1024 * 1024; // 100 MB total assembled ZIP via chunked upload
+const CHUNK_UPLOAD_DIR = path.join(os.tmpdir(), 'ish-chunk-uploads');
+const UPLOAD_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
+const JOB_ID_RE = /^job-[a-z0-9-]{8,48}$/;
 const MAX_CLOCK_SKEW_SECONDS = 60;
 const HOSTNAME_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{2,48}$/;
@@ -281,6 +286,311 @@ async function runCmd(bin, args, timeoutOrOpts = 15000) {
       code: err?.code,
     };
   }
+}
+
+function runCmdStreaming(bin, args, opts = {}, onChunk = null) {
+  return new Promise(resolve => {
+    const timeout = Number(opts.timeoutMs) || 300000;
+    const child = spawn(bin, args, {
+      shell: false,
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      env: {
+        ...process.env,
+        PATH: `${process.env.HOME || '/home/ab'}/.wasmer/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+        ...(opts.env || {}),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill('SIGTERM');
+      } catch {}
+      setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {}
+      }, 4000);
+    }, timeout);
+
+    const pushBuf = (current, chunk) => {
+      const next = current + chunk;
+      return next.length > 65536 ? next.slice(-65536) : next;
+    };
+
+    child.stdout.on('data', d => {
+      const text = d.toString('utf8');
+      stdout = pushBuf(stdout, text);
+      if (typeof onChunk === 'function') onChunk(text);
+    });
+    child.stderr.on('data', d => {
+      const text = d.toString('utf8');
+      stderr = pushBuf(stderr, text);
+      if (typeof onChunk === 'function') onChunk(text);
+    });
+
+    child.on('error', err => {
+      clearTimeout(timer);
+      const msg = err?.message || 'Failed to spawn process';
+      if (typeof onChunk === 'function') onChunk(`\n${msg}\n`);
+      resolve({ ok: false, stdout, stderr: stderr || msg, code: -1 });
+    });
+
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (timedOut) {
+        const msg = `\nCommand timed out after ${Math.round(timeout / 1000)}s.\n`;
+        if (typeof onChunk === 'function') onChunk(msg);
+        resolve({ ok: false, stdout, stderr: (stderr + msg).trim(), code: 124 });
+        return;
+      }
+      resolve({ ok: code === 0, stdout, stderr, code: code ?? -1 });
+    });
+  });
+}
+
+// ============================================================================
+// Chunked ZIP Upload Store + Async Background Build Job Runner
+// Solves Vercel's 4.5 MB payload limit & 10s-60s timeout + Cloudflare's 100s timeout.
+// ============================================================================
+const buildJobs = new Map();
+
+function pruneBuildJobs() {
+  const now = Date.now();
+  for (const [id, job] of buildJobs.entries()) {
+    const refTime = job.finishedAt ? Date.parse(job.finishedAt) : Date.parse(job.startedAt);
+    if (job.status !== 'running' && now - refTime > 60 * 60 * 1000) {
+      buildJobs.delete(id);
+    }
+  }
+  while (buildJobs.size > 30) {
+    const oldestKey = buildJobs.keys().next().value;
+    if (!oldestKey) break;
+    buildJobs.delete(oldestKey);
+  }
+}
+
+function createBuildJob({ kind, appId, title, meta = {} }) {
+  pruneBuildJobs();
+  const id = `job-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+  const job = {
+    id,
+    kind,
+    appId,
+    title: title || appId,
+    status: 'running', // 'running' | 'done' | 'failed'
+    stage: 'starting',
+    message: '',
+    error: '',
+    log: '',
+    result: null,
+    meta,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+  };
+  buildJobs.set(id, job);
+  return job;
+}
+
+function appendJobLog(job, text) {
+  if (!job || !text) return;
+  const clean = redactAgentSecrets(String(text));
+  const next = job.log + clean;
+  job.log = next.length > 48000 ? next.slice(-48000) : next;
+}
+
+function finishBuildJob(job, { ok, message, error, result }) {
+  if (!job) return;
+  job.status = ok ? 'done' : 'failed';
+  job.stage = ok ? 'done' : 'failed';
+  job.message = message || (ok ? 'Completed successfully.' : '');
+  job.error = ok ? '' : error || 'Build failed.';
+  job.result = result || null;
+  job.finishedAt = new Date().toISOString();
+}
+
+function handleGetJob(res, jobId, claimFinalize = false) {
+  if (!JOB_ID_RE.test(jobId)) {
+    return sendJson(res, 400, { success: false, error: 'Invalid jobId format.' });
+  }
+  const job = buildJobs.get(jobId);
+  if (!job) {
+    return sendJson(res, 404, { success: false, error: 'Build job not found or expired.' });
+  }
+  let shouldPersist = false;
+  if (claimFinalize && job.status !== 'running' && !job.persisted) {
+    job.persisted = true;
+    shouldPersist = true;
+  }
+  return sendJson(res, 200, { success: true, job, shouldPersist });
+}
+
+function cleanupStaleChunkUploads() {
+  try {
+    if (!fs.existsSync(CHUNK_UPLOAD_DIR)) return;
+    const cutoff = Date.now() - 45 * 60 * 1000;
+    for (const entry of fs.readdirSync(CHUNK_UPLOAD_DIR, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const full = path.join(CHUNK_UPLOAD_DIR, entry.name);
+      try {
+        const st = fs.statSync(full);
+        if (st.mtimeMs < cutoff) {
+          fs.rmSync(full, { recursive: true, force: true });
+        }
+      } catch {}
+    }
+  } catch {}
+}
+
+function handleUploadChunk(res, body) {
+  const uploadId = typeof body?.uploadId === 'string' ? body.uploadId.trim() : '';
+  const chunkIndex = Number(body?.chunkIndex);
+  const totalChunks = Number(body?.totalChunks);
+  const chunkBase64 = typeof body?.chunkBase64 === 'string' ? body.chunkBase64 : '';
+
+  if (!UPLOAD_ID_RE.test(uploadId)) {
+    return sendJson(res, 400, { success: false, error: 'Invalid uploadId.' });
+  }
+  if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 120) {
+    return sendJson(res, 400, { success: false, error: 'totalChunks must be between 1 and 120.' });
+  }
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
+    return sendJson(res, 400, { success: false, error: 'Invalid chunkIndex.' });
+  }
+  if (!chunkBase64 || chunkBase64.length > 8 * 1024 * 1024) {
+    return sendJson(res, 400, { success: false, error: 'Chunk payload empty or exceeds 6 MB limit.' });
+  }
+
+  cleanupStaleChunkUploads();
+  const sessionDir = path.resolve(CHUNK_UPLOAD_DIR, uploadId);
+  if (!sessionDir.startsWith(path.resolve(CHUNK_UPLOAD_DIR) + path.sep)) {
+    return sendJson(res, 400, { success: false, error: 'Invalid upload path.' });
+  }
+
+  const rawBuf = Buffer.from(chunkBase64, 'base64');
+  if (rawBuf.length === 0 || rawBuf.length > 6 * 1024 * 1024) {
+    return sendJson(res, 400, { success: false, error: 'Decoded chunk size out of range.' });
+  }
+
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const partName = `part-${String(chunkIndex).padStart(5, '0')}.bin`;
+  fs.writeFileSync(path.join(sessionDir, partName), rawBuf);
+  fs.writeFileSync(
+    path.join(sessionDir, 'meta.json'),
+    JSON.stringify({ uploadId, totalChunks, updatedAt: Date.now() })
+  );
+
+  return sendJson(res, 200, {
+    success: true,
+    uploadId,
+    chunkIndex,
+    totalChunks,
+    bytes: rawBuf.length,
+  });
+}
+
+function assembleChunkedUpload(uploadId, destZipPath) {
+  if (!UPLOAD_ID_RE.test(uploadId)) {
+    return { ok: false, error: 'Invalid uploadId.' };
+  }
+  const sessionDir = path.resolve(CHUNK_UPLOAD_DIR, uploadId);
+  if (!sessionDir.startsWith(path.resolve(CHUNK_UPLOAD_DIR) + path.sep) || !fs.existsSync(sessionDir)) {
+    return { ok: false, error: 'Upload session not found or expired. Please select the ZIP and upload again.' };
+  }
+
+  try {
+    const metaPath = path.join(sessionDir, 'meta.json');
+    if (!fs.existsSync(metaPath)) {
+      return { ok: false, error: 'Upload session metadata missing.' };
+    }
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    const totalChunks = Number(meta.totalChunks);
+    if (!Number.isInteger(totalChunks) || totalChunks < 1) {
+      return { ok: false, error: 'Invalid upload chunk count.' };
+    }
+
+    let totalBytes = 0;
+    const fd = fs.openSync(destZipPath, 'w');
+    try {
+      for (let i = 0; i < totalChunks; i++) {
+        const partPath = path.join(sessionDir, `part-${String(i).padStart(5, '0')}.bin`);
+        if (!fs.existsSync(partPath)) {
+          return { ok: false, error: `Missing upload chunk ${i + 1} of ${totalChunks}.` };
+        }
+        const buf = fs.readFileSync(partPath);
+        totalBytes += buf.length;
+        if (totalBytes > MAX_CHUNKED_ZIP_BYTES) {
+          return { ok: false, error: 'Assembled ZIP exceeds the 100 MB safety limit.' };
+        }
+        fs.writeSync(fd, buf);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    if (totalBytes < 22) {
+      return { ok: false, error: 'Uploaded ZIP file is too small or empty.' };
+    }
+    return { ok: true, totalBytes };
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Failed assembling uploaded chunks.' };
+  } finally {
+    try {
+      fs.rmSync(sessionDir, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
+async function safeExtractZipToDir(zipPath, outDir, opts = {}) {
+  const maxUncompressedMb = Number(opts.maxUncompressedMb) || 350;
+  // Safe Python extraction: skips node_modules/.next/.git/.venv/__pycache__ BEFORE symlink & size checks,
+  // while strictly blocking Zip Slip (../), absolute paths, and symlinks in actual project source files.
+  const pyScript = [
+    'import os, sys, zipfile',
+    'zpath, outdir, max_mb = sys.argv[1], os.path.realpath(sys.argv[2]), int(sys.argv[3])',
+    'SKIP_DIRS = {"__MACOSX", "node_modules", ".next", ".git", ".venv", "venv", "__pycache__", ".cache"}',
+    'total = 0',
+    'extracted = 0',
+    'skipped = 0',
+    'if not zipfile.is_zipfile(zpath):',
+    '  raise RuntimeError("Uploaded file is not a valid ZIP archive.")',
+    'with zipfile.ZipFile(zpath, "r") as zf:',
+    '  for info in zf.infolist():',
+    '    name = info.filename.replace("\\\\", "/")',
+    '    parts = [p for p in name.split("/") if p]',
+    '    if not parts or name.endswith(".DS_Store") or any(p in SKIP_DIRS for p in parts):',
+    '      skipped += 1',
+    '      continue',
+    '    if name.startswith("/") or ".." in parts:',
+    '      raise RuntimeError("Unsafe path blocked: " + info.filename)',
+    '    if (info.external_attr >> 16) & 0o170000 == 0o120000:',
+    '      raise RuntimeError("Symlink entry blocked: " + info.filename)',
+    '    total += info.file_size',
+    '    if total > max_mb * 1024 * 1024:',
+    '      raise RuntimeError(f"Uncompressed source exceeds {max_mb} MB limit")',
+    '    dest = os.path.realpath(os.path.join(outdir, name))',
+    '    if not (dest == outdir or dest.startswith(outdir + os.sep)):',
+    '      raise RuntimeError("Path escapes target: " + info.filename)',
+    '    if info.is_dir():',
+    '      os.makedirs(dest, exist_ok=True)',
+    '    else:',
+    '      os.makedirs(os.path.dirname(dest), exist_ok=True)',
+    '      with zf.open(info, "r") as src, open(dest, "wb") as dst:',
+    '        dst.write(src.read())',
+    '      extracted += 1',
+    'print(f"Extracted {extracted} source file(s), skipped {skipped} ignored cache/dependency entries.")',
+  ].join('\n');
+
+  const pyRes = await runCmd('python3', ['-c', pyScript, zipPath, outDir, String(maxUncompressedMb)], 60000);
+  if (!pyRes.ok) {
+    return { ok: false, error: (pyRes.stderr || pyRes.stdout || 'Safe ZIP extraction failed.').trim() };
+  }
+  return { ok: true, summary: (pyRes.stdout || '').trim() };
 }
 
 function sendJson(res, status, payload) {
@@ -1517,7 +1827,14 @@ function generateTenantDockerfile(plan) {
   return '';
 }
 
-async function handleDeployZip(res, body) {
+async function runDeployZipCore(body, onLog = null, onStage = null) {
+  const emitLog = msg => {
+    if (typeof onLog === 'function' && msg) onLog(msg);
+  };
+  const setStage = s => {
+    if (typeof onStage === 'function') onStage(s);
+  };
+
   const slug = String(body?.slug || '')
     .trim()
     .toLowerCase()
@@ -1527,71 +1844,71 @@ async function handleDeployZip(res, body) {
   const engine = body?.engine === 'onshore' ? 'onshore' : 'offshore';
   const rawStack = String(body?.stackType || 'static').trim().toLowerCase();
   const zipBase64 = typeof body?.zipBase64 === 'string' ? body.zipBase64 : '';
+  const uploadId = typeof body?.uploadId === 'string' ? body.uploadId.trim() : '';
   const hostname = String(body?.hostname || '').trim().toLowerCase();
   const vpnProfile = String(body?.vpnProfile || '').trim().toLowerCase();
   const requestedPort = Number(body?.internalPort);
 
-  if (!SLUG_RE.test(slug) || !zipBase64) {
-    return sendJson(res, 400, { success: false, ok: false, error: 'Missing valid slug or zipBase64 payload.' });
+  if (!SLUG_RE.test(slug) || (!zipBase64 && !uploadId)) {
+    return { status: 400, payload: { success: false, ok: false, error: 'Missing valid slug or ZIP payload.' } };
   }
   if (isProtectedWorkload(slug)) {
-    return sendJson(res, 403, { success: false, ok: false, error: `Slug "${slug}" is reserved.` });
+    return { status: 403, payload: { success: false, ok: false, error: `Slug "${slug}" is reserved.` } };
   }
   if (hostname && !HOSTNAME_RE.test(hostname)) {
-    return sendJson(res, 400, { success: false, ok: false, error: 'Invalid hostname format.' });
+    return { status: 400, payload: { success: false, ok: false, error: 'Invalid hostname format.' } };
   }
   if (vpnProfile) {
     if (!PROFILE_RE.test(vpnProfile)) {
-      return sendJson(res, 400, { success: false, ok: false, error: 'Invalid VPN profile name.' });
+      return { status: 400, payload: { success: false, ok: false, error: 'Invalid VPN profile name.' } };
     }
     if (vpnProfile === 'italy' || PROTECTED_WORKLOADS.has(`expressvpn-${vpnProfile}`)) {
-      return sendJson(res, 403, {
-        success: false,
-        ok: false,
-        error: 'Cannot attach tenant containers to protected expressvpn-italy (used by Mailbox Scanner). Create a dedicated tenant location profile first.',
-      });
+      return {
+        status: 403,
+        payload: {
+          success: false,
+          ok: false,
+          error: 'Cannot attach tenant containers to protected expressvpn-italy (used by Mailbox Scanner). Create a dedicated tenant location profile first.',
+        },
+      };
     }
   }
 
   const tenantBase = '/home/ab/hosted-tenants';
   const tenantDir = path.resolve(tenantBase, slug);
   if (!tenantDir.startsWith(path.resolve(tenantBase) + path.sep)) {
-    return sendJson(res, 400, { success: false, ok: false, error: 'Invalid tenant directory path.' });
+    return { status: 400, payload: { success: false, ok: false, error: 'Invalid tenant directory path.' } };
   }
 
   const zipPath = path.join('/tmp', `${slug}-${Date.now()}.zip`);
 
+  setStage('extracting');
+  emitLog(`==> Preparing source archive for ${slug}...\n`);
   try {
-    fs.writeFileSync(zipPath, Buffer.from(zipBase64, 'base64'));
-
-    // Defense-in-depth host-side Zip Slip & symlink verification before extraction
-    const listCheck = await runCmd('unzip', ['-Z', '-1', zipPath], 10000);
-    if (!listCheck.ok) {
-      return sendJson(res, 400, { success: false, ok: false, error: 'Invalid or corrupt ZIP archive.' });
-    }
-    const zipEntries = listCheck.stdout.split('\n').filter(Boolean);
-    for (const entry of zipEntries) {
-      if (entry.startsWith('/') || entry.includes('\\') || entry.split('/').includes('..')) {
-        return sendJson(res, 400, { success: false, ok: false, error: `Blocked unsafe ZIP path: ${entry}` });
+    if (uploadId) {
+      const assembled = assembleChunkedUpload(uploadId, zipPath);
+      if (!assembled.ok) {
+        return { status: 400, payload: { success: false, ok: false, error: assembled.error } };
       }
-    }
-    const modeCheck = await runCmd('unzip', ['-Z', zipPath], 10000);
-    if (modeCheck.ok && modeCheck.stdout.split('\n').some(line => line.trimStart().startsWith('l'))) {
-      return sendJson(res, 400, { success: false, ok: false, error: 'Blocked symlink entry inside ZIP archive.' });
+      emitLog(`Assembled uploaded ZIP (${(assembled.totalBytes / (1024 * 1024)).toFixed(2)} MB).\n`);
+    } else {
+      fs.writeFileSync(zipPath, Buffer.from(zipBase64, 'base64'));
     }
 
     fs.rmSync(tenantDir, { recursive: true, force: true });
     fs.mkdirSync(tenantDir, { recursive: true });
-    const extractRes = await runCmd('unzip', ['-o', '-q', zipPath, '-d', tenantDir], 30000);
-    if (!extractRes.ok) {
-      return sendJson(res, 500, { success: false, ok: false, error: extractRes.stderr || 'Failed to extract ZIP.' });
+    const extRes = await safeExtractZipToDir(zipPath, tenantDir, { maxUncompressedMb: 350 });
+    if (!extRes.ok) {
+      return { status: 400, payload: { success: false, ok: false, error: extRes.error } };
     }
+    emitLog(`${extRes.summary || 'ZIP extracted.'}\n`);
     unwrapSingleRootFolder(tenantDir);
   } finally {
     try { fs.unlinkSync(zipPath); } catch {}
   }
 
   // Auto-detect exact project framework, runtime version, package manager, & build/start commands
+  setStage('detecting');
   const plan = detectTenantBuildPlan(tenantDir);
   const publicBuildPlan = {
     framework: plan.framework,
@@ -1605,13 +1922,14 @@ async function handleDeployZip(res, body) {
     baseImage: plan.baseImage,
     ...(plan.staticOutputDir ? { staticOutputDir: plan.staticOutputDir } : {}),
   };
+  emitLog(`==> Detected ${plan.framework} (${plan.baseImage}) · Install: ${plan.installCommand}\n`);
 
   if (engine === 'onshore') {
     const owner = (process.env.WASMER_OWNER || '').trim();
     const token = (process.env.WASMER_TOKEN || '').trim();
     if (!token || !owner) {
       fs.rmSync(tenantDir, { recursive: true, force: true });
-      return sendJson(res, 400, { success: false, ok: false, error: 'WASMER_TOKEN / WASMER_OWNER not configured on Ubuntu host.' });
+      return { status: 400, payload: { success: false, ok: false, error: 'WASMER_TOKEN / WASMER_OWNER not configured on Ubuntu host.' } };
     }
     const effectiveStack = plan.runtime !== 'static' ? plan.runtime : rawStack;
     const pkg =
@@ -1625,29 +1943,34 @@ async function handleDeployZip(res, body) {
       `kind: wasmer.io/App.v0\nowner: ${owner}\nname: ${slug}\npackage: ${pkg}\n`
     );
 
-    const out = await runCmd('wasmer', ['deploy', '--non-interactive', '--build-remote'], {
-      cwd: tenantDir,
-      env: { WASMER_TOKEN: token },
-      timeoutMs: 120000,
-    });
+    setStage('building');
+    const out = await runCmdStreaming(
+      'wasmer',
+      ['deploy', '--non-interactive', '--build-remote'],
+      { cwd: tenantDir, env: { WASMER_TOKEN: token }, timeoutMs: 180000 },
+      emitLog
+    );
     fs.rmSync(tenantDir, { recursive: true, force: true });
     if (!out.ok) {
-      return sendJson(res, 500, { success: false, ok: false, error: out.stderr || out.stdout || 'wasmer deploy failed' });
+      return { status: 500, payload: { success: false, ok: false, error: out.stderr || out.stdout || 'wasmer deploy failed' } };
     }
-    return sendJson(res, 200, {
-      success: true,
-      ok: true,
-      engine: 'ubuntu_wasmer_cli',
-      url: `https://${slug}.wasmer.app`,
-      buildPlan: publicBuildPlan,
-      output: out.stdout.slice(0, 500),
-    });
+    return {
+      status: 200,
+      payload: {
+        success: true,
+        ok: true,
+        engine: 'ubuntu_wasmer_cli',
+        url: `https://${slug}.wasmer.app`,
+        buildPlan: publicBuildPlan,
+        output: out.stdout.slice(0, 500),
+      },
+    };
   }
 
   // Offshore hardened Docker deployment
   const internalPort = await allocateFreeTenantPort(requestedPort, hostname);
   if (!internalPort) {
-    return sendJson(res, 503, { success: false, ok: false, error: 'No free tenant ports available (3200-3999).' });
+    return { status: 503, payload: { success: false, ok: false, error: 'No free tenant ports available (3200-3999).' } };
   }
 
   // Fail-closed VPN readiness verification when a custom location profile is requested
@@ -1658,11 +1981,14 @@ async function handleDeployZip(res, body) {
       10000
     );
     if (!vpnStatus.ok || !/connected to/i.test(vpnStatus.stdout)) {
-      return sendJson(res, 503, {
-        success: false,
-        ok: false,
-        error: `Fail-closed block: location profile "expressvpn-${vpnProfile}" is not connected.`,
-      });
+      return {
+        status: 503,
+        payload: {
+          success: false,
+          ok: false,
+          error: `Fail-closed block: location profile "expressvpn-${vpnProfile}" is not connected.`,
+        },
+      };
     }
   }
 
@@ -1679,6 +2005,7 @@ async function handleDeployZip(res, body) {
   let buildLog = '';
 
   if (plan.needsDockerBuild) {
+    setStage('building');
     const customImg = `tenant-img-${slug}:latest`;
     // Always ensure stale Windows/macOS node_modules or .venv inside ZIP do not pollute Linux container builds
     const dockerIgnorePath = path.join(tenantDir, '.dockerignore');
@@ -1689,7 +2016,7 @@ async function handleDeployZip(res, body) {
       );
     }
 
-    const buildArgs = ['build', '-t', customImg];
+    const buildArgs = ['build', '--progress=plain', '-t', customImg];
     if (!plan.useExistingDockerfile) {
       const genPath = path.join(tenantDir, '.ish.Dockerfile');
       fs.writeFileSync(genPath, generateTenantDockerfile(plan));
@@ -1697,19 +2024,25 @@ async function handleDeployZip(res, body) {
     }
     buildArgs.push(tenantDir);
 
-    const buildRes = await runCmd('docker', buildArgs, {
-      timeoutMs: 240000,
-      env: { DOCKER_BUILDKIT: '1' },
-    });
-    buildLog = [buildRes.stdout, buildRes.stderr].filter(Boolean).join('\n').slice(-6000);
+    emitLog(`==> Running docker build (${customImg})...\n`);
+    const buildRes = await runCmdStreaming(
+      'docker',
+      buildArgs,
+      { timeoutMs: 360000, env: { DOCKER_BUILDKIT: '1' } },
+      emitLog
+    );
+    buildLog = [buildRes.stdout, buildRes.stderr].filter(Boolean).join('\n').slice(-16000);
     if (!buildRes.ok) {
-      return sendJson(res, 500, {
-        success: false,
-        ok: false,
-        buildPlan: publicBuildPlan,
-        buildLog,
-        error: `Auto-build failed for ${plan.framework} (${plan.baseImage}): ${(buildRes.stderr || buildRes.stdout || 'docker build error').slice(-400)}`,
-      });
+      return {
+        status: 500,
+        payload: {
+          success: false,
+          ok: false,
+          buildPlan: publicBuildPlan,
+          buildLog,
+          error: `Auto-build failed for ${plan.framework} (${plan.baseImage}): ${(buildRes.stderr || buildRes.stdout || 'docker build error').slice(-400)}`,
+        },
+      };
     }
 
     image = customImg;
@@ -1745,6 +2078,8 @@ async function handleDeployZip(res, body) {
     ];
   }
 
+  setStage('starting');
+  emitLog(`==> Starting container ${containerName}...\n`);
   const memLimit = plan.needsDockerBuild && !plan.isStaticSpa ? '512m' : '256m';
   const cpuLimit = plan.needsDockerBuild && !plan.isStaticSpa ? '0.75' : '0.5';
 
@@ -1773,29 +2108,74 @@ async function handleDeployZip(res, body) {
   dockerArgs.push(image, ...containerCmd);
   const runRes = await runCmd('docker', dockerArgs, 90000);
   if (!runRes.ok) {
-    return sendJson(res, 500, {
-      success: false,
-      ok: false,
-      buildPlan: publicBuildPlan,
-      error: runRes.stderr || 'Failed to start tenant container.',
-    });
+    return {
+      status: 500,
+      payload: {
+        success: false,
+        ok: false,
+        buildPlan: publicBuildPlan,
+        buildLog,
+        error: runRes.stderr || 'Failed to start tenant container.',
+      },
+    };
   }
 
   if (hostname && !vpnProfile) {
     saveTenantRoute(hostname, '127.0.0.1', internalPort, slug);
   }
 
-  return sendJson(res, 200, {
-    success: true,
-    ok: true,
-    engine: 'ubuntu_docker',
-    containerName,
-    internalPort: vpnProfile ? null : internalPort,
-    vpnAttached: Boolean(vpnProfile),
-    buildPlan: publicBuildPlan,
-    ...(buildLog ? { buildLog } : {}),
-    url: hostname && !vpnProfile ? `https://${hostname}` : `http://127.0.0.1:${internalPort}`,
-  });
+  const finalUrl = hostname && !vpnProfile ? `https://${hostname}` : `http://127.0.0.1:${internalPort}`;
+  emitLog(`==> Deployed ${containerName} (${finalUrl})\n`);
+
+  return {
+    status: 200,
+    payload: {
+      success: true,
+      ok: true,
+      engine: 'ubuntu_docker',
+      containerName,
+      internalPort: vpnProfile ? null : internalPort,
+      vpnAttached: Boolean(vpnProfile),
+      buildPlan: publicBuildPlan,
+      ...(buildLog ? { buildLog } : {}),
+      url: finalUrl,
+    },
+  };
+}
+
+async function handleDeployZip(res, body) {
+  if (body?.async === true) {
+    const slug = String(body?.slug || '').trim().toLowerCase();
+    const job = createBuildJob({
+      kind: 'custom_deploy',
+      appId: slug || 'custom',
+      title: `Deploy ${body?.meta?.name || slug || 'Admin App'}`,
+      meta: body?.meta && typeof body.meta === 'object' ? body.meta : {},
+    });
+    void (async () => {
+      try {
+        const out = await runDeployZipCore(
+          body,
+          chunk => appendJobLog(job, chunk),
+          stage => { job.stage = stage; }
+        );
+        finishBuildJob(job, {
+          ok: Boolean(out.payload?.ok),
+          message: out.payload?.ok
+            ? `Deployed ${out.payload.containerName || slug}${out.payload.url ? ` (${out.payload.url})` : ''}!`
+            : '',
+          error: out.payload?.error || 'Deploy failed.',
+          result: out.payload,
+        });
+      } catch (err) {
+        finishBuildJob(job, { ok: false, error: err?.message || 'Unexpected deploy error.' });
+      }
+    })();
+    return sendJson(res, 202, { success: true, ok: true, async: true, jobId: job.id, status: job.status });
+  }
+
+  const out = await runDeployZipCore(body);
+  return sendJson(res, out.status, out.payload);
 }
 
 async function handleTunnelConnect(res, body) {
@@ -2153,8 +2533,17 @@ async function gracefulRestartKopi() {
   };
 }
 
-async function rebuildAndRecreateMailboxScanner() {
+async function rebuildAndRecreateMailboxScanner(onLog = null, onStage = null) {
+  const emitLog = msg => {
+    if (typeof onLog === 'function' && msg) onLog(msg);
+  };
+  const setStage = s => {
+    if (typeof onStage === 'function') onStage(s);
+  };
+
   const dir = ADMIN_APP_PATHS['mailbox-scanner'];
+  setStage('checking_vpn');
+  emitLog('==> Checking expressvpn-italy connection...\n');
   const vpnState = await inspectVpnContainer('expressvpn-italy', 'running');
   if (vpnState.status !== 'connected') {
     return {
@@ -2162,6 +2551,7 @@ async function rebuildAndRecreateMailboxScanner() {
       error: `Fail-closed guard: expressvpn-italy is "${vpnState.status}" (must be connected before rebuilding/starting mailbox-scanner).`,
     };
   }
+  emitLog(`expressvpn-italy connected (${vpnState.region || 'italy'}${vpnState.exitIp ? ` · ${vpnState.exitIp}` : ''}).\n`);
 
   const secretEnvFile = fs.existsSync(path.join(dir, '.env.production'))
     ? path.join(dir, '.env.production')
@@ -2172,22 +2562,28 @@ async function rebuildAndRecreateMailboxScanner() {
     return { ok: false, error: 'Missing /home/ab/mymailboxscanner/.env required for container mount.' };
   }
 
-  const buildArgs = ['build', '-t', 'mailbox-scanner:1.0'];
+  const buildArgs = ['build', '--progress=plain', '-t', 'mailbox-scanner:1.0'];
   if (fs.existsSync(secretEnvFile)) {
     buildArgs.push('--secret', `id=app_env,src=${secretEnvFile}`);
   }
   buildArgs.push(dir);
 
-  const buildRes = await runCmd('docker', buildArgs, {
-    timeoutMs: 300000,
-    env: { DOCKER_BUILDKIT: '1' },
-  });
-  const buildLog = [buildRes.stdout, buildRes.stderr].filter(Boolean).join('\n').slice(-16000);
+  setStage('building');
+  emitLog('==> Building mailbox-scanner:1.0 Docker image (BuildKit)...\n');
+  const buildRes = await runCmdStreaming(
+    'docker',
+    buildArgs,
+    { timeoutMs: 420000, env: { DOCKER_BUILDKIT: '1' } },
+    emitLog
+  );
+  const buildLog = [buildRes.stdout, buildRes.stderr].filter(Boolean).join('\n').slice(-24000);
   if (!buildRes.ok) {
     return { ok: false, error: 'Docker build failed for mailbox-scanner:1.0.', output: buildLog };
   }
 
   // Stop & recreate container attached strictly to expressvpn-italy's network namespace
+  setStage('restarting');
+  emitLog('==> Recreating mailbox-scanner container on expressvpn-italy network...\n');
   await runCmd('docker', ['stop', '-t', '15', 'mailbox-scanner'], 25000);
   await runCmd('docker', ['rm', '-f', 'mailbox-scanner'], 15000);
 
@@ -2214,6 +2610,7 @@ async function rebuildAndRecreateMailboxScanner() {
     };
   }
 
+  emitLog('==> mailbox-scanner:1.0 is live on https://s.0uth.com!\n');
   return {
     ok: true,
     message: 'Rebuilt mailbox-scanner:1.0 and started container on expressvpn-italy network.',
@@ -2236,15 +2633,13 @@ function copyDirectoryPreserving(srcDir, destDir) {
   }
 }
 
-async function extractAdminZipUpdate(appId, zipBase64) {
+async function extractAdminZipUpdate(appId, zipInput, onLog = null) {
+  const emitLog = msg => {
+    if (typeof onLog === 'function' && msg) onLog(msg);
+  };
   const targetDir = ADMIN_APP_PATHS[appId];
   if (!targetDir || !fs.existsSync(targetDir)) {
     return { ok: false, error: `App directory not found for ${appId}.` };
-  }
-
-  const rawBuf = Buffer.from(zipBase64, 'base64');
-  if (rawBuf.length < 32 || rawBuf.length > 52 * 1024 * 1024) {
-    return { ok: false, error: 'ZIP must be between 32 bytes and 50 MB.' };
   }
 
   const stamp = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
@@ -2252,38 +2647,27 @@ async function extractAdminZipUpdate(appId, zipBase64) {
   const stageDir = path.join(os.tmpdir(), `admin-app-${appId}-${stamp}-stage`);
 
   try {
-    fs.writeFileSync(tmpZip, rawBuf);
-    fs.mkdirSync(stageDir, { recursive: true });
-
-    // Safe Python extraction rejecting path traversal & symlinks
-    const pyScript = [
-      'import os, sys, zipfile',
-      'zpath, outdir = sys.argv[1], os.path.realpath(sys.argv[2])',
-      'total = 0',
-      'with zipfile.ZipFile(zpath, "r") as zf:',
-      '  for info in zf.infolist():',
-      '    if (info.external_attr >> 16) & 0o170000 == 0o120000:',
-      '      raise RuntimeError("Symlink entry blocked: " + info.filename)',
-      '    name = info.filename.replace("\\\\", "/")',
-      '    if name.startswith("/") or ".." in name.split("/"):',
-      '      raise RuntimeError("Unsafe path blocked: " + info.filename)',
-      '    if name.startswith("__MACOSX/") or name.endswith(".DS_Store"): continue',
-      '    total += info.file_size',
-      '    if total > 250 * 1024 * 1024: raise RuntimeError("Uncompressed ZIP exceeds 250 MB limit")',
-      '    dest = os.path.realpath(os.path.join(outdir, name))',
-      '    if not (dest == outdir or dest.startswith(outdir + os.sep)):',
-      '      raise RuntimeError("Path escapes target: " + info.filename)',
-      '    if info.is_dir(): os.makedirs(dest, exist_ok=True)',
-      '    else:',
-      '      os.makedirs(os.path.dirname(dest), exist_ok=True)',
-      '      with zf.open(info, "r") as src, open(dest, "wb") as dst:',
-      '        dst.write(src.read())',
-    ].join('\n');
-
-    const pyRes = await runCmd('python3', ['-c', pyScript, tmpZip, stageDir], 30000);
-    if (!pyRes.ok) {
-      return { ok: false, error: pyRes.stderr || 'Safe ZIP extraction failed.' };
+    if (typeof zipInput === 'object' && zipInput?.uploadId) {
+      const assembled = assembleChunkedUpload(zipInput.uploadId, tmpZip);
+      if (!assembled.ok) {
+        return { ok: false, error: assembled.error };
+      }
+      emitLog(`Assembled chunked ZIP (${(assembled.totalBytes / (1024 * 1024)).toFixed(2)} MB).\n`);
+    } else {
+      const zipBase64 = typeof zipInput === 'string' ? zipInput : zipInput?.zipBase64 || '';
+      const rawBuf = Buffer.from(zipBase64, 'base64');
+      if (rawBuf.length < 22 || rawBuf.length > MAX_CHUNKED_ZIP_BYTES) {
+        return { ok: false, error: 'ZIP must be between 22 bytes and 100 MB.' };
+      }
+      fs.writeFileSync(tmpZip, rawBuf);
     }
+
+    fs.mkdirSync(stageDir, { recursive: true });
+    const ext = await safeExtractZipToDir(tmpZip, stageDir, { maxUncompressedMb: 350 });
+    if (!ext.ok) {
+      return { ok: false, error: ext.error };
+    }
+    emitLog(`${ext.summary || 'ZIP extracted.'}\n`);
 
     // Unwrap single top-level folder if present
     const topEntries = fs
@@ -2295,7 +2679,8 @@ async function extractAdminZipUpdate(appId, zipBase64) {
         : stageDir;
 
     copyDirectoryPreserving(sourceRoot, targetDir);
-    return { ok: true };
+    emitLog(`Applied updated files into ${targetDir} (preserved .env*, data/, logs/, backups/).\n`);
+    return { ok: true, summary: ext.summary || '' };
   } finally {
     try {
       fs.rmSync(tmpZip, { force: true });
@@ -2448,54 +2833,104 @@ async function handleAdminAppsAction(res, body) {
       return sendJson(res, out.ok ? 200 : 500, { success: out.ok, ...out });
     }
     if (action === 'rebuild') {
-      const dir = ADMIN_APP_PATHS.kopi;
-      const inst = await runCmd('npm', ['install', '--no-audit', '--no-fund'], {
-        cwd: dir,
-        timeoutMs: 180000,
-        env: buildEnv,
-      });
-      if (!inst.ok) {
-        return sendJson(res, 500, {
-          success: false,
-          error: 'npm install failed for Kopi.',
-          output: [inst.stdout, inst.stderr].filter(Boolean).join('\n').slice(-16000),
-        });
-      }
-      const bld = await runCmd('npm', ['run', 'build'], {
-        cwd: dir,
-        timeoutMs: 240000,
-        env: buildEnv,
-      });
-      const buildLog = [inst.stdout, bld.stdout, bld.stderr].filter(Boolean).join('\n').slice(-16000);
-      if (!bld.ok) {
-        return sendJson(res, 500, {
-          success: false,
-          error: 'npm run build failed for Kopi.',
+      const runKopiRebuild = async (onLog, onStage) => {
+        const dir = ADMIN_APP_PATHS.kopi;
+        onStage?.('installing');
+        onLog?.('==> Running npm install for Kopi...\n');
+        const inst = await runCmdStreaming(
+          'npm',
+          ['install', '--no-audit', '--no-fund'],
+          { cwd: dir, timeoutMs: 240000, env: buildEnv },
+          onLog
+        );
+        if (!inst.ok) {
+          return {
+            ok: false,
+            error: 'npm install failed for Kopi.',
+            output: [inst.stdout, inst.stderr].filter(Boolean).join('\n').slice(-16000),
+          };
+        }
+        onStage?.('building');
+        onLog?.('==> Running npm run build for Kopi...\n');
+        const bld = await runCmdStreaming(
+          'npm',
+          ['run', 'build'],
+          { cwd: dir, timeoutMs: 300000, env: buildEnv },
+          onLog
+        );
+        const buildLog = [inst.stdout, bld.stdout, bld.stderr].filter(Boolean).join('\n').slice(-16000);
+        if (!bld.ok) {
+          return { ok: false, error: 'npm run build failed for Kopi.', output: buildLog };
+        }
+        onStage?.('restarting');
+        onLog?.('==> Restarting kopi.service...\n');
+        const rst = await gracefulRestartKopi();
+        onLog?.(`${rst.message || rst.error || ''}\n`);
+        return {
+          ok: rst.ok,
+          message: rst.message || 'Kopi rebuilt and restarted.',
           output: buildLog,
-        });
+          error: rst.error,
+        };
+      };
+
+      if (body?.async === true) {
+        const job = createBuildJob({ kind: 'admin_rebuild', appId: 'kopi', title: 'Rebuild Kopi' });
+        void (async () => {
+          try {
+            const out = await runKopiRebuild(
+              chunk => appendJobLog(job, chunk),
+              stage => { job.stage = stage; }
+            );
+            finishBuildJob(job, { ok: out.ok, message: out.message, error: out.error });
+          } catch (err) {
+            finishBuildJob(job, { ok: false, error: err?.message || 'Kopi rebuild failed.' });
+          }
+        })();
+        return sendJson(res, 202, { success: true, async: true, jobId: job.id, status: job.status });
       }
-      const rst = await gracefulRestartKopi();
-      return sendJson(res, rst.ok ? 200 : 500, {
-        success: rst.ok,
-        message: rst.message || 'Kopi rebuilt and restarted.',
-        output: buildLog,
-        error: rst.error,
-      });
+
+      const out = await runKopiRebuild();
+      return sendJson(res, out.ok ? 200 : 500, { success: out.ok, ...out });
     }
     if (action === 'rebuild_broker_image') {
-      const dir = ADMIN_APP_PATHS.kopi;
-      const bld = await runCmd(
-        'docker',
-        ['build', '-f', path.join(dir, 'docker', 'Dockerfile'), '-t', 'kopi-broker-terminal:latest', dir],
-        { timeoutMs: 300000, env: { DOCKER_BUILDKIT: '1' } }
-      );
-      const output = [bld.stdout, bld.stderr].filter(Boolean).join('\n').slice(-16000);
-      return sendJson(res, bld.ok ? 200 : 500, {
-        success: bld.ok,
-        message: bld.ok ? 'Rebuilt kopi-broker-terminal:latest.' : undefined,
-        error: bld.ok ? undefined : 'Failed to rebuild kopi-broker-terminal image.',
-        output,
-      });
+      const runBrokerBuild = async (onLog, onStage) => {
+        const dir = ADMIN_APP_PATHS.kopi;
+        onStage?.('building');
+        onLog?.('==> Building kopi-broker-terminal:latest...\n');
+        const bld = await runCmdStreaming(
+          'docker',
+          ['build', '--progress=plain', '-f', path.join(dir, 'docker', 'Dockerfile'), '-t', 'kopi-broker-terminal:latest', dir],
+          { timeoutMs: 360000, env: { DOCKER_BUILDKIT: '1' } },
+          onLog
+        );
+        const output = [bld.stdout, bld.stderr].filter(Boolean).join('\n').slice(-16000);
+        return {
+          ok: bld.ok,
+          message: bld.ok ? 'Rebuilt kopi-broker-terminal:latest.' : undefined,
+          error: bld.ok ? undefined : 'Failed to rebuild kopi-broker-terminal image.',
+          output,
+        };
+      };
+
+      if (body?.async === true) {
+        const job = createBuildJob({ kind: 'admin_rebuild', appId: 'kopi', title: 'Rebuild Kopi Broker Image' });
+        void (async () => {
+          try {
+            const out = await runBrokerBuild(
+              chunk => appendJobLog(job, chunk),
+              stage => { job.stage = stage; }
+            );
+            finishBuildJob(job, { ok: out.ok, message: out.message, error: out.error });
+          } catch (err) {
+            finishBuildJob(job, { ok: false, error: err?.message || 'Broker image build failed.' });
+          }
+        })();
+        return sendJson(res, 202, { success: true, async: true, jobId: job.id, status: job.status });
+      }
+
+      const out = await runBrokerBuild();
+      return sendJson(res, out.ok ? 200 : 500, { success: out.ok, ...out });
     }
   }
 
@@ -2535,6 +2970,25 @@ async function handleAdminAppsAction(res, body) {
       });
     }
     if (action === 'rebuild') {
+      if (body?.async === true) {
+        const job = createBuildJob({
+          kind: 'admin_rebuild',
+          appId: 'mailbox-scanner',
+          title: 'Rebuild Mailbox Scanner',
+        });
+        void (async () => {
+          try {
+            const out = await rebuildAndRecreateMailboxScanner(
+              chunk => appendJobLog(job, chunk),
+              stage => { job.stage = stage; }
+            );
+            finishBuildJob(job, { ok: out.ok, message: out.message, error: out.error });
+          } catch (err) {
+            finishBuildJob(job, { ok: false, error: err?.message || 'Rebuild failed.' });
+          }
+        })();
+        return sendJson(res, 202, { success: true, async: true, jobId: job.id, status: job.status });
+      }
       const out = await rebuildAndRecreateMailboxScanner();
       return sendJson(res, out.ok ? 200 : 500, { success: out.ok, ...out });
     }
@@ -2669,35 +3123,50 @@ async function handleAdminAppsAction(res, body) {
   return sendJson(res, 400, { success: false, error: `Unsupported action "${action}" for app "${appId}".` });
 }
 
-async function handleAdminAppsUpdate(res, body) {
+async function runAdminAppsUpdateCore(body, onLog = null, onStage = null) {
+  const emitLog = msg => {
+    if (typeof onLog === 'function' && msg) onLog(msg);
+  };
+  const setStage = s => {
+    if (typeof onStage === 'function') onStage(s);
+  };
+
   const appId = typeof body?.appId === 'string' ? body.appId.trim() : '';
   const zipBase64 = typeof body?.zipBase64 === 'string' ? body.zipBase64.trim() : '';
+  const uploadId = typeof body?.uploadId === 'string' ? body.uploadId.trim() : '';
   const gitPull = Boolean(body?.gitPull);
 
   if (appId !== 'kopi' && appId !== 'mailbox-scanner') {
-    return sendJson(res, 400, { success: false, error: 'Updates are supported for kopi and mailbox-scanner.' });
+    return { status: 400, payload: { success: false, error: 'Updates are supported for kopi and mailbox-scanner.' } };
   }
 
   const targetDir = ADMIN_APP_PATHS[appId];
   let prepLog = '';
 
-  if (zipBase64) {
-    const ext = await extractAdminZipUpdate(appId, zipBase64);
+  if (uploadId || zipBase64) {
+    setStage('extracting');
+    emitLog(`==> Extracting update ZIP for ${appId}...\n`);
+    const ext = await extractAdminZipUpdate(appId, uploadId ? { uploadId } : { zipBase64 }, emitLog);
     if (!ext.ok) {
-      return sendJson(res, 400, { success: false, error: ext.error || 'Could not extract update ZIP.' });
+      return { status: 400, payload: { success: false, error: ext.error || 'Could not extract update ZIP.' } };
     }
-    prepLog = `Extracted ZIP into ${targetDir} (preserved .env*, data/, logs/, backups/).\n`;
+    prepLog = `Extracted ZIP into ${targetDir} (preserved .env*, data/, logs/, backups/).\n${ext.summary ? ext.summary + '\n' : ''}`;
   } else if (gitPull) {
-    const pull = await runCmd('git', ['-C', targetDir, 'pull', '--ff-only'], 45000);
+    setStage('git_pull');
+    emitLog(`==> Running git pull in ${targetDir}...\n`);
+    const pull = await runCmdStreaming('git', ['-C', targetDir, 'pull', '--ff-only'], { timeoutMs: 45000 }, emitLog);
     if (!pull.ok) {
-      return sendJson(res, 400, {
-        success: false,
-        error: pull.stderr || 'git pull failed (ensure git remote origin is configured and working tree is clean).',
-      });
+      return {
+        status: 400,
+        payload: {
+          success: false,
+          error: pull.stderr || 'git pull failed (ensure git remote origin is configured and working tree is clean).',
+        },
+      };
     }
     prepLog = `git pull:\n${pull.stdout}\n`;
   } else {
-    return sendJson(res, 400, { success: false, error: 'Provide either zipBase64 or gitPull: true.' });
+    return { status: 400, payload: { success: false, error: 'Provide uploadId, zipBase64, or gitPull: true.' } };
   }
 
   if (appId === 'kopi') {
@@ -2705,47 +3174,105 @@ async function handleAdminAppsUpdate(res, body) {
     const buildEnv = {
       PATH: `${nodeBinDir}:${CONSOLE_HOME_DIR}/.wasmer/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
     };
-    const inst = await runCmd('npm', ['install', '--no-audit', '--no-fund'], {
-      cwd: targetDir,
-      timeoutMs: 180000,
-      env: buildEnv,
-    });
+    setStage('installing');
+    emitLog('==> Running npm install for Kopi...\n');
+    const inst = await runCmdStreaming(
+      'npm',
+      ['install', '--no-audit', '--no-fund'],
+      { cwd: targetDir, timeoutMs: 240000, env: buildEnv },
+      emitLog
+    );
     if (!inst.ok) {
-      return sendJson(res, 500, {
-        success: false,
-        error: 'Update files applied, but npm install failed for Kopi.',
-        output: `${prepLog}${inst.stdout}\n${inst.stderr}`.slice(-16000),
-      });
+      return {
+        status: 500,
+        payload: {
+          success: false,
+          error: 'Update files applied, but npm install failed for Kopi.',
+          output: `${prepLog}${inst.stdout}\n${inst.stderr}`.slice(-20000),
+        },
+      };
     }
-    const bld = await runCmd('npm', ['run', 'build'], {
-      cwd: targetDir,
-      timeoutMs: 240000,
-      env: buildEnv,
-    });
-    const combined = `${prepLog}${inst.stdout}\n${bld.stdout}\n${bld.stderr}`.slice(-16000);
+    setStage('building');
+    emitLog('==> Running npm run build for Kopi...\n');
+    const bld = await runCmdStreaming(
+      'npm',
+      ['run', 'build'],
+      { cwd: targetDir, timeoutMs: 300000, env: buildEnv },
+      emitLog
+    );
+    const combined = `${prepLog}${inst.stdout}\n${bld.stdout}\n${bld.stderr}`.slice(-20000);
     if (!bld.ok) {
-      return sendJson(res, 500, {
-        success: false,
-        error: 'Update files applied, but npm run build failed for Kopi.',
-        output: combined,
-      });
+      return {
+        status: 500,
+        payload: {
+          success: false,
+          error: 'Update files applied, but npm run build failed for Kopi.',
+          output: combined,
+        },
+      };
     }
+    setStage('restarting');
+    emitLog('==> Restarting kopi.service...\n');
     const rst = await gracefulRestartKopi();
-    return sendJson(res, rst.ok ? 200 : 500, {
-      success: rst.ok,
-      message: rst.message || 'Kopi updated, built, and restarted.',
-      output: combined,
-      error: rst.error,
-    });
+    emitLog(`${rst.message || rst.error || ''}\n`);
+    return {
+      status: rst.ok ? 200 : 500,
+      payload: {
+        success: rst.ok,
+        message: rst.message || 'Kopi updated, built, and restarted.',
+        output: combined,
+        error: rst.error,
+      },
+    };
   }
 
-  const mb = await rebuildAndRecreateMailboxScanner();
-  return sendJson(res, mb.ok ? 200 : 500, {
-    success: mb.ok,
-    message: mb.message,
-    error: mb.error,
-    output: `${prepLog}${mb.output || ''}`.slice(-16000),
-  });
+  const mb = await rebuildAndRecreateMailboxScanner(emitLog, setStage);
+  return {
+    status: mb.ok ? 200 : 500,
+    payload: {
+      success: mb.ok,
+      message: mb.message,
+      error: mb.error,
+      output: `${prepLog}${mb.output || ''}`.slice(-24000),
+    },
+  };
+}
+
+async function handleAdminAppsUpdate(res, body) {
+  const appId = typeof body?.appId === 'string' ? body.appId.trim() : '';
+  if (appId !== 'kopi' && appId !== 'mailbox-scanner') {
+    return sendJson(res, 400, { success: false, error: 'Updates are supported for kopi and mailbox-scanner.' });
+  }
+
+  if (body?.async === true) {
+    const job = createBuildJob({
+      kind: body?.gitPull ? 'admin_git_update' : 'admin_zip_update',
+      appId,
+      title: `${body?.gitPull ? 'Git Pull & Rebuild' : 'ZIP Update'} ${appId}`,
+      meta: body?.meta && typeof body.meta === 'object' ? body.meta : {},
+    });
+    void (async () => {
+      try {
+        const out = await runAdminAppsUpdateCore(
+          body,
+          chunk => appendJobLog(job, chunk),
+          stage => { job.stage = stage; }
+        );
+        finishBuildJob(job, {
+          ok: Boolean(out.payload?.success),
+          message: out.payload?.message || `Updated ${appId}.`,
+          error: out.payload?.error || `Failed to update ${appId}.`,
+          result: out.payload,
+        });
+      } catch (err) {
+        finishBuildJob(job, { ok: false, error: err?.message || `Unexpected error updating ${appId}.` });
+      }
+    })();
+    return sendJson(res, 202, { success: true, async: true, jobId: job.id, status: job.status });
+  }
+
+  const out = await runAdminAppsUpdateCore(body);
+  return sendJson(res, out.status, out.payload);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -2755,7 +3282,9 @@ const server = http.createServer(async (req, res) => {
     const bodyLimit =
       parsedUrl.pathname === '/api/deploy/zip' || parsedUrl.pathname === '/api/admin-apps/update'
         ? MAX_DEPLOY_BODY_BYTES
-        : MAX_BODY_BYTES;
+        : parsedUrl.pathname === '/api/uploads/chunk'
+          ? MAX_CHUNK_BODY_BYTES
+          : MAX_BODY_BYTES;
     const rawBody = req.method === 'POST' || req.method === 'PUT' ? await readRequestBody(req, bodyLimit) : '';
 
     const authErr = verifyRequestAuth(req, pathWithQuery, rawBody);
@@ -2801,6 +3330,13 @@ const server = http.createServer(async (req, res) => {
     }
     if (method === 'POST' && pathname === '/api/console/exec') {
       return await handleConsoleExec(res, jsonBody);
+    }
+    if (method === 'POST' && pathname === '/api/uploads/chunk') {
+      return handleUploadChunk(res, jsonBody);
+    }
+    const jobMatch = pathname.match(/^\/api\/jobs\/([^/]+)$/);
+    if (method === 'GET' && jobMatch) {
+      return handleGetJob(res, decodeURIComponent(jobMatch[1]), parsedUrl.searchParams.get('claim') === '1');
     }
     if (method === 'GET' && pathname === '/api/admin-apps') {
       return await handleAdminAppsInventory(res);

@@ -17,13 +17,126 @@ import { safeErrorMessage, verifySameOrigin } from '@/lib/security';
 import type { HostBuildPlan } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
-const MAX_ADMIN_ZIP_BYTES = 50 * 1024 * 1024; // 50 MB
+const MAX_ADMIN_ZIP_BYTES = 100 * 1024 * 1024; // 100 MB (chunked)
+const MAX_CHUNK_BYTES = 4 * 1024 * 1024; // Fits safely under Vercel's 4.5 MB body limit
+const UPLOAD_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
+const JOB_ID_RE = /^job-[a-z0-9-]{8,48}$/;
 
-export async function GET() {
+interface AgentBuildJob {
+  id: string;
+  kind: string;
+  appId: string;
+  title: string;
+  status: 'running' | 'done' | 'failed';
+  stage: string;
+  message: string;
+  error: string;
+  log: string;
+  result?: Record<string, unknown> | null;
+  meta?: Record<string, unknown> | null;
+  startedAt: string;
+  finishedAt?: string | null;
+}
+
+export async function GET(request: Request) {
   try {
     if (!(await isAdminAuthenticated())) {
       return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
+    }
+
+    const url = new URL(request.url);
+    const jobId = (url.searchParams.get('jobId') || '').trim();
+    if (jobId) {
+      if (!JOB_ID_RE.test(jobId)) {
+        return NextResponse.json({ success: false, error: 'Invalid jobId.' }, { status: 400 });
+      }
+      const agentCfg = await getHostAgentConfig();
+      if (!agentCfg.enabled || !agentCfg.baseUrl) {
+        return NextResponse.json(
+          { success: false, error: 'Ubuntu Host Agent is not connected.' },
+          { status: 503 }
+        );
+      }
+
+      const jobRes = await callHostAgent<{
+        success?: boolean;
+        job?: AgentBuildJob;
+        shouldPersist?: boolean;
+        error?: string;
+      }>(agentCfg, 'GET', `/api/jobs/${encodeURIComponent(jobId)}?claim=1`, undefined, 15_000);
+
+      if (!jobRes.ok || !jobRes.data?.job) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              jobRes.status === 404
+                ? 'Build job not found (if Ubuntu Host Agent was restarted, check app status).'
+                : jobRes.data?.error || jobRes.error || 'Could not poll build job status.',
+          },
+          { status: jobRes.status >= 400 ? jobRes.status : 502 }
+        );
+      }
+
+      const job = jobRes.data.job;
+      let savedApp = null;
+
+      if (jobRes.data.shouldPersist && job.status !== 'running') {
+        const meta = (job.meta || {}) as Record<string, unknown>;
+        const result = (job.result || {}) as Record<string, unknown>;
+
+        if (job.kind === 'custom_deploy' && job.status === 'done' && result.ok) {
+          const slug = String(meta.slug || job.appId || '').trim().toLowerCase();
+          const name = String(meta.name || slug || 'Admin App').trim();
+          const existingId = typeof meta.existingId === 'string' ? meta.existingId.trim() : '';
+          const hostname = typeof meta.hostname === 'string' ? meta.hostname.trim().toLowerCase() : '';
+          const vpnProfile = typeof meta.vpnProfile === 'string' ? meta.vpnProfile.trim().toLowerCase() : '';
+          const buildPlan = (result.buildPlan || undefined) as HostBuildPlan | undefined;
+
+          savedApp = await upsertAdminDeployedApp({
+            ...(existingId ? { id: existingId } : {}),
+            name,
+            slug,
+            containerName:
+              typeof result.containerName === 'string' && result.containerName
+                ? result.containerName
+                : `tenant-${slug}`,
+            hostname: hostname || undefined,
+            url: typeof result.url === 'string' ? result.url : undefined,
+            internalPort: typeof result.internalPort === 'number' ? result.internalPort : null,
+            egressMode: vpnProfile ? 'vpn' : 'direct',
+            vpnProfile: vpnProfile || undefined,
+            buildPlan,
+          }).catch(() => null);
+        }
+
+        const auditAction =
+          job.kind === 'custom_deploy'
+            ? meta.existingId
+              ? 'admin_app.custom_redeploy'
+              : 'admin_app.custom_deploy'
+            : job.kind === 'admin_git_update'
+              ? 'admin_app.git_update'
+              : job.kind === 'admin_rebuild'
+                ? 'admin_app.rebuild'
+                : 'admin_app.zip_update';
+
+        await appendHostAuditEvent({
+          actor: 'admin',
+          action: auditAction,
+          targetType: 'project',
+          targetId: job.appId || 'admin-app',
+          result: job.status === 'done' ? 'success' : 'error',
+          summary:
+            job.status === 'done'
+              ? job.message || `Completed ${job.title}.`
+              : `Failed ${job.title}: ${job.error || 'build error'}`,
+        }).catch(() => {});
+      }
+
+      return NextResponse.json({ success: true, job, ...(savedApp ? { app: savedApp } : {}) });
     }
 
     const [agentCfg, deployedApps, poolDomains, hostingCfg] = await Promise.all([
@@ -144,9 +257,73 @@ export async function POST(request: Request) {
 
     const contentType = (request.headers.get('content-type') || '').toLowerCase();
 
-    // 1. Multipart .zip upload (deploy new Admin app OR update existing Kopi / Mailbox Scanner / Custom Admin app)
+    // 1. Multipart upload: either a <= 4 MB chunk OR a direct small .zip upload
     if (contentType.includes('multipart/form-data')) {
       const form = await request.formData();
+      const mode = String(form.get('mode') || '').trim();
+
+      // 1.0 Chunked upload (<= 4 MB per chunk — works on Vercel's 4.5 MB limit for ZIPs up to 100 MB)
+      if (mode === 'upload_chunk') {
+        const uploadId = String(form.get('uploadId') || '').trim();
+        const chunkIndex = Number(form.get('chunkIndex'));
+        const totalChunks = Number(form.get('totalChunks'));
+        const chunkEntry = form.get('chunk');
+
+        if (!UPLOAD_ID_RE.test(uploadId)) {
+          return NextResponse.json({ success: false, error: 'Invalid uploadId.' }, { status: 400 });
+        }
+        if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 120) {
+          return NextResponse.json({ success: false, error: 'Invalid totalChunks.' }, { status: 400 });
+        }
+        if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
+          return NextResponse.json({ success: false, error: 'Invalid chunkIndex.' }, { status: 400 });
+        }
+        if (!(chunkEntry instanceof Blob) || chunkEntry.size <= 0 || chunkEntry.size > MAX_CHUNK_BYTES) {
+          return NextResponse.json(
+            { success: false, error: 'Upload chunk must be between 1 byte and 4 MB.' },
+            { status: 400 }
+          );
+        }
+
+        const chunkBuf = Buffer.from(await chunkEntry.arrayBuffer());
+        const chunkRes = await callHostAgent<{
+          success?: boolean;
+          uploadId?: string;
+          chunkIndex?: number;
+          totalChunks?: number;
+          error?: string;
+        }>(
+          agentCfg,
+          'POST',
+          '/api/uploads/chunk',
+          {
+            uploadId,
+            chunkIndex,
+            totalChunks,
+            chunkBase64: chunkBuf.toString('base64'),
+          },
+          30_000
+        );
+
+        if (!chunkRes.ok) {
+          const hint =
+            chunkRes.status === 404
+              ? 'Ubuntu Host Agent needs the latest server.mjs pushed (supports chunked uploads & live builds). Run: scp .\\ubuntu-host-agent\\server.mjs ubuntu-remote:/home/ab/ubuntu-host-agent/server.mjs && ssh -t ubuntu-remote "sudo systemctl restart ish-host-agent"'
+              : chunkRes.data?.error || chunkRes.error || `Chunk ${chunkIndex + 1}/${totalChunks} upload failed.`;
+          return NextResponse.json(
+            { success: false, error: hint, upgradeRequired: chunkRes.status === 404 },
+            { status: chunkRes.status >= 400 ? chunkRes.status : 502 }
+          );
+        }
+
+        return NextResponse.json({
+          success: true,
+          uploadId,
+          chunkIndex,
+          totalChunks,
+        });
+      }
+
       const appId = String(form.get('appId') || '').trim();
       const file = form.get('file');
 
@@ -335,9 +512,140 @@ export async function POST(request: Request) {
       );
     }
 
+    if (action === 'start_zip_update') {
+      if (appId !== 'kopi' && appId !== 'mailbox-scanner') {
+        return NextResponse.json(
+          { success: false, error: 'Unsupported ZIP update target.' },
+          { status: 400 }
+        );
+      }
+      const uploadId = typeof body?.uploadId === 'string' ? body.uploadId.trim() : '';
+      const fileName = typeof body?.fileName === 'string' ? body.fileName.trim() : 'update.zip';
+      if (!UPLOAD_ID_RE.test(uploadId)) {
+        return NextResponse.json({ success: false, error: 'Invalid uploadId.' }, { status: 400 });
+      }
+
+      const startRes = await callHostAgent<{
+        success?: boolean;
+        async?: boolean;
+        jobId?: string;
+        status?: string;
+        error?: string;
+      }>(
+        agentCfg,
+        'POST',
+        '/api/admin-apps/update',
+        { appId, uploadId, async: true, meta: { fileName } },
+        25_000
+      );
+
+      if (!startRes.ok || !startRes.data?.jobId) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              startRes.data?.error ||
+              startRes.error ||
+              `Failed to start ${appId} update job on Ubuntu.`,
+          },
+          { status: startRes.status >= 400 ? startRes.status : 502 }
+        );
+      }
+
+      return NextResponse.json({
+        success: true,
+        async: true,
+        jobId: startRes.data.jobId,
+        status: startRes.data.status || 'running',
+      });
+    }
+
+    if (action === 'start_custom_deploy') {
+      const uploadId = typeof body?.uploadId === 'string' ? body.uploadId.trim() : '';
+      const fileName = typeof body?.fileName === 'string' ? body.fileName.trim() : 'project.zip';
+      const rawName =
+        (typeof body?.name === 'string' ? body.name.trim() : '') || fileName.replace(/\.zip$/i, '');
+      const existingId = typeof body?.deployedAppId === 'string' ? body.deployedAppId.trim() : '';
+      const existingSlug =
+        typeof body?.slug === 'string' ? body.slug.trim().toLowerCase() : '';
+      const hostname =
+        typeof body?.hostname === 'string' ? body.hostname.trim().toLowerCase() : '';
+      const vpnProfile =
+        typeof body?.vpnProfile === 'string' ? body.vpnProfile.trim().toLowerCase() : '';
+
+      if (!UPLOAD_ID_RE.test(uploadId)) {
+        return NextResponse.json({ success: false, error: 'Invalid uploadId.' }, { status: 400 });
+      }
+      if (hostname && !isValidHostname(hostname)) {
+        return NextResponse.json(
+          { success: false, error: 'Invalid public hostname (e.g. tool.fuiio.com).' },
+          { status: 400 }
+        );
+      }
+
+      const safeBase =
+        rawName
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 26) || 'app';
+      const slug =
+        existingSlug && /^[a-z0-9][a-z0-9-]{2,46}$/.test(existingSlug)
+          ? existingSlug
+          : `adm-${safeBase}-${crypto.randomBytes(2).toString('hex')}`.slice(0, 40);
+
+      const startRes = await callHostAgent<{
+        success?: boolean;
+        ok?: boolean;
+        async?: boolean;
+        jobId?: string;
+        status?: string;
+        error?: string;
+      }>(
+        agentCfg,
+        'POST',
+        '/api/deploy/zip',
+        {
+          slug,
+          engine: 'offshore',
+          uploadId,
+          hostname,
+          vpnProfile,
+          async: true,
+          meta: { existingId, name: rawName, slug, hostname, vpnProfile, fileName },
+        },
+        25_000
+      );
+
+      if (!startRes.ok || !startRes.data?.jobId) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              startRes.data?.error ||
+              startRes.error ||
+              `Failed to start deploy job for "${rawName}".`,
+          },
+          { status: startRes.status >= 400 ? startRes.status : 502 }
+        );
+      }
+
+      return NextResponse.json({
+        success: true,
+        async: true,
+        jobId: startRes.data.jobId,
+        slug,
+        status: startRes.data.status || 'running',
+      });
+    }
+
     if (action === 'git_update') {
+      const useAsync = body?.async !== false;
       const res = await callHostAgent<{
         success?: boolean;
+        async?: boolean;
+        jobId?: string;
+        status?: string;
         message?: string;
         output?: string;
         error?: string;
@@ -345,9 +653,18 @@ export async function POST(request: Request) {
         agentCfg,
         'POST',
         '/api/admin-apps/update',
-        { appId, gitPull: true },
-        360_000
+        { appId, gitPull: true, ...(useAsync ? { async: true } : {}) },
+        useAsync ? 25_000 : 360_000
       );
+
+      if (useAsync && res.ok && res.data?.jobId) {
+        return NextResponse.json({
+          success: true,
+          async: true,
+          jobId: res.data.jobId,
+          status: res.data.status || 'running',
+        });
+      }
 
       await appendHostAuditEvent({
         actor: 'admin',
@@ -372,13 +689,23 @@ export async function POST(request: Request) {
     }
 
     const isLongOp = action === 'rebuild' || action === 'rebuild_broker_image';
+    const useAsyncLongOp = isLongOp && body?.async !== false;
     const res = await callHostAgent<Record<string, unknown>>(
       agentCfg,
       'POST',
       '/api/admin-apps/action',
-      body || {},
-      isLongOp ? 360_000 : 35_000
+      useAsyncLongOp ? { ...(body || {}), async: true } : body || {},
+      useAsyncLongOp ? 25_000 : isLongOp ? 360_000 : 35_000
     );
+
+    if (useAsyncLongOp && res.ok && typeof res.data?.jobId === 'string') {
+      return NextResponse.json({
+        success: true,
+        async: true,
+        jobId: res.data.jobId,
+        status: res.data.status || 'running',
+      });
+    }
 
     const geo =
       res.ok && typeof res.data?.exitIp === 'string' && res.data.exitIp.trim()
