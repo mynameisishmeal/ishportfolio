@@ -189,6 +189,9 @@ export default function HostSection() {
 
   const [uploadingId, setUploadingId] = useState<string | null>(null);
   const [deployingId, setDeployingId] = useState<string | null>(null);
+  const [uploadProgressMap, setUploadProgressMap] = useState<
+    Record<string, { percent: number; label: string }>
+  >({});
   const [selectedFiles, setSelectedFiles] = useState<Record<string, File | null>>({});
   const [uploadMsg, setUploadMsg] = useState<
     Record<string, { type: 'ok' | 'err'; text: string }>
@@ -502,6 +505,10 @@ export default function HostSection() {
       }
 
       if (file.size <= CHUNK_SIZE) {
+        setUploadProgressMap(prev => ({
+          ...prev,
+          [reqItem.id]: { percent: 30, label: 'Uploading ZIP archive...' },
+        }));
         const fd = new FormData();
         fd.append('requestId', reqItem.id);
         fd.append('projectName', reqItem.projectName);
@@ -524,8 +531,16 @@ export default function HostSection() {
           }));
           return;
         }
+        setUploadProgressMap(prev => ({
+          ...prev,
+          [reqItem.id]: { percent: 65, label: 'Upload complete — building on server...' },
+        }));
       } else {
         const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+        setUploadProgressMap(prev => ({
+          ...prev,
+          [reqItem.id]: { percent: 5, label: `Uploading chunk 1/${totalChunks}...` },
+        }));
         const uploadId =
           typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
             ? `hup-${crypto.randomUUID()}`
@@ -563,11 +578,23 @@ export default function HostSection() {
           }
 
           const pct = Math.min(99, Math.round(((chunkIndex + 1) / totalChunks) * 100));
+          setUploadProgressMap(prev => ({
+            ...prev,
+            [reqItem.id]: {
+              percent: Math.max(8, Math.round(pct * 0.65)),
+              label: `Uploading ZIP (${pct}% · chunk ${chunkIndex + 1}/${totalChunks})...`,
+            },
+          }));
           setUploadMsg(prev => ({
             ...prev,
             [reqItem.id]: { type: 'ok', text: `Uploading ZIP... ${pct}%` },
           }));
         }
+
+        setUploadProgressMap(prev => ({
+          ...prev,
+          [reqItem.id]: { percent: 70, label: 'Finalizing archive & starting build...' },
+        }));
 
         const finRes = await fetch('/api/host/upload', {
           method: 'POST',
@@ -596,6 +623,10 @@ export default function HostSection() {
       }
 
       setSelectedFiles(prev => ({ ...prev, [reqItem.id]: null }));
+      setUploadProgressMap(prev => ({
+        ...prev,
+        [reqItem.id]: { percent: 82, label: 'Building & deploying your project...' },
+      }));
       setUploadMsg(prev => ({
         ...prev,
         [reqItem.id]: {
@@ -611,6 +642,10 @@ export default function HostSection() {
         });
         const depData = await depRes.json().catch(() => null);
         if (depRes.ok && depData?.success && depData?.url) {
+          setUploadProgressMap(prev => ({
+            ...prev,
+            [reqItem.id]: { percent: 100, label: 'Deployed live!' },
+          }));
           setUploadMsg(prev => ({
             ...prev,
             [reqItem.id]: {
@@ -638,6 +673,13 @@ export default function HostSection() {
       }));
     } finally {
       setUploadingId(null);
+      window.setTimeout(() => {
+        setUploadProgressMap(prev => {
+          const copy = { ...prev };
+          delete copy[reqItem.id];
+          return copy;
+        });
+      }, 4000);
     }
   };
 
@@ -1905,6 +1947,30 @@ export default function HostSection() {
                                   </span>
                                 </button>
                               </div>
+                              {uploadProgressMap[reqItem.id] ? (
+                                <div className="space-y-1.5">
+                                  <div className="flex items-center justify-between text-[11px]">
+                                    <span className="font-medium text-amber-300">
+                                      {uploadProgressMap[reqItem.id].label}
+                                    </span>
+                                    <span className="font-mono-code font-bold text-amber-300">
+                                      {uploadProgressMap[reqItem.id].percent}%
+                                    </span>
+                                  </div>
+                                  <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-900 ring-1 ring-white/10">
+                                    <div
+                                      className={`h-full rounded-full transition-all duration-500 ease-out ${
+                                        uploadProgressMap[reqItem.id].percent >= 100
+                                          ? 'bg-emerald-400'
+                                          : 'bg-gradient-to-r from-amber-400 to-emerald-400 animate-pulse'
+                                      }`}
+                                      style={{
+                                        width: `${Math.max(uploadProgressMap[reqItem.id].percent, 4)}%`,
+                                      }}
+                                    />
+                                  </div>
+                                </div>
+                              ) : null}
                               {msg ? (
                                 <p
                                   className={`text-xs ${

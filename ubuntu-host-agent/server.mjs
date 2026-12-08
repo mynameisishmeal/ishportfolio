@@ -28,10 +28,12 @@ const ROUTER_PORT = Number(process.env.HOST_ROUTER_PORT || 4191);
 const AUTH_TOKEN = (process.env.HOST_AGENT_TOKEN || '').trim();
 const SIGNING_SECRET = (process.env.HOST_AGENT_SECRET || '').trim();
 const MAX_BODY_BYTES = 64 * 1024;
-const MAX_CHUNK_BODY_BYTES = 10 * 1024 * 1024; // 10 MB for a <= 6 MB base64 chunk
-const MAX_DEPLOY_BODY_BYTES = 72 * 1024 * 1024; // 72 MB for up to 50 MB base64 ZIP
-const MAX_CHUNKED_ZIP_BYTES = 100 * 1024 * 1024; // 100 MB total assembled ZIP via chunked upload
-const CHUNK_UPLOAD_DIR = path.join(os.tmpdir(), 'ish-chunk-uploads');
+const MAX_CHUNK_BODY_BYTES = 10 * 1024 * 1024; // 10 MB for a <= 4 MB binary (~5.3 MB base64) chunk
+const MAX_DEPLOY_BODY_BYTES = 72 * 1024 * 1024; // 72 MB for legacy single-shot base64 ZIP
+const MAX_CHUNKED_ZIP_BYTES = 500 * 1024 * 1024; // 500 MB total assembled ZIP via chunked upload
+const TENANT_BASE_DIR = '/home/ab/hosted-tenants';
+const ROUTES_FILE = path.join(TENANT_BASE_DIR, 'routes.json');
+const CHUNK_UPLOAD_DIR = path.join(TENANT_BASE_DIR, '.uploads'); // Stored on 70 GB SSD, not /tmp RAM tmpfs
 const UPLOAD_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
 const JOB_ID_RE = /^job-[a-z0-9-]{8,48}$/;
 const MAX_CLOCK_SKEW_SECONDS = 60;
@@ -42,8 +44,6 @@ const RESERVED_PORTS = new Set([
   8080, 8081, 8082, 8083, 8084, 8085,
   9081, 9082, 9083, 9084, 9085, 20241,
 ]);
-const TENANT_BASE_DIR = '/home/ab/hosted-tenants';
-const ROUTES_FILE = path.join(TENANT_BASE_DIR, 'routes.json');
 
 if (AUTH_TOKEN.length < 24 || SIGNING_SECRET.length < 24) {
   console.error(
@@ -433,9 +433,8 @@ function handleGetJob(res, jobId, claimFinalize = false) {
 function cleanupStaleChunkUploads() {
   try {
     if (!fs.existsSync(CHUNK_UPLOAD_DIR)) return;
-    const cutoff = Date.now() - 45 * 60 * 1000;
+    const cutoff = Date.now() - 90 * 60 * 1000;
     for (const entry of fs.readdirSync(CHUNK_UPLOAD_DIR, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
       const full = path.join(CHUNK_UPLOAD_DIR, entry.name);
       try {
         const st = fs.statSync(full);
@@ -456,8 +455,8 @@ function handleUploadChunk(res, body) {
   if (!UPLOAD_ID_RE.test(uploadId)) {
     return sendJson(res, 400, { success: false, error: 'Invalid uploadId.' });
   }
-  if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 120) {
-    return sendJson(res, 400, { success: false, error: 'totalChunks must be between 1 and 120.' });
+  if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 300) {
+    return sendJson(res, 400, { success: false, error: 'totalChunks must be between 1 and 300.' });
   }
   if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
     return sendJson(res, 400, { success: false, error: 'Invalid chunkIndex.' });
@@ -525,7 +524,7 @@ function assembleChunkedUpload(uploadId, destZipPath) {
         const buf = fs.readFileSync(partPath);
         totalBytes += buf.length;
         if (totalBytes > MAX_CHUNKED_ZIP_BYTES) {
-          return { ok: false, error: 'Assembled ZIP exceeds the 100 MB safety limit.' };
+          return { ok: false, error: 'Assembled ZIP exceeds the 500 MB safety limit.' };
         }
         fs.writeSync(fd, buf);
       }
@@ -547,9 +546,9 @@ function assembleChunkedUpload(uploadId, destZipPath) {
 }
 
 async function safeExtractZipToDir(zipPath, outDir, opts = {}) {
-  const maxUncompressedMb = Number(opts.maxUncompressedMb) || 350;
+  const maxUncompressedMb = Number(opts.maxUncompressedMb) || 1024;
   // Safe Python extraction: skips node_modules/.next/.git/.venv/__pycache__ BEFORE symlink & size checks,
-  // while strictly blocking Zip Slip (../), absolute paths, and symlinks in actual project source files.
+  // supports ZIP64, and strictly blocks Zip Slip (../), absolute paths, and symlinks in actual project source files.
   const pyScript = [
     'import os, sys, zipfile',
     'zpath, outdir, max_mb = sys.argv[1], os.path.realpath(sys.argv[2]), int(sys.argv[3])',
@@ -586,7 +585,7 @@ async function safeExtractZipToDir(zipPath, outDir, opts = {}) {
     'print(f"Extracted {extracted} source file(s), skipped {skipped} ignored cache/dependency entries.")',
   ].join('\n');
 
-  const pyRes = await runCmd('python3', ['-c', pyScript, zipPath, outDir, String(maxUncompressedMb)], 60000);
+  const pyRes = await runCmd('python3', ['-c', pyScript, zipPath, outDir, String(maxUncompressedMb)], 180000);
   if (!pyRes.ok) {
     return { ok: false, error: (pyRes.stderr || pyRes.stdout || 'Safe ZIP extraction failed.').trim() };
   }
@@ -1880,7 +1879,8 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
     return { status: 400, payload: { success: false, ok: false, error: 'Invalid tenant directory path.' } };
   }
 
-  const zipPath = path.join('/tmp', `${slug}-${Date.now()}.zip`);
+  fs.mkdirSync(CHUNK_UPLOAD_DIR, { recursive: true });
+  const zipPath = path.join(CHUNK_UPLOAD_DIR, `${slug}-${Date.now()}.zip`);
 
   setStage('extracting');
   emitLog(`==> Preparing source archive for ${slug}...\n`);
@@ -1897,7 +1897,7 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
 
     fs.rmSync(tenantDir, { recursive: true, force: true });
     fs.mkdirSync(tenantDir, { recursive: true });
-    const extRes = await safeExtractZipToDir(zipPath, tenantDir, { maxUncompressedMb: 350 });
+    const extRes = await safeExtractZipToDir(zipPath, tenantDir, { maxUncompressedMb: 1024 });
     if (!extRes.ok) {
       return { status: 400, payload: { success: false, ok: false, error: extRes.error } };
     }
@@ -2643,8 +2643,9 @@ async function extractAdminZipUpdate(appId, zipInput, onLog = null) {
   }
 
   const stamp = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-  const tmpZip = path.join(os.tmpdir(), `admin-app-${appId}-${stamp}.zip`);
-  const stageDir = path.join(os.tmpdir(), `admin-app-${appId}-${stamp}-stage`);
+  fs.mkdirSync(CHUNK_UPLOAD_DIR, { recursive: true });
+  const tmpZip = path.join(CHUNK_UPLOAD_DIR, `admin-app-${appId}-${stamp}.zip`);
+  const stageDir = path.join(CHUNK_UPLOAD_DIR, `admin-app-${appId}-${stamp}-stage`);
 
   try {
     if (typeof zipInput === 'object' && zipInput?.uploadId) {
@@ -2657,13 +2658,13 @@ async function extractAdminZipUpdate(appId, zipInput, onLog = null) {
       const zipBase64 = typeof zipInput === 'string' ? zipInput : zipInput?.zipBase64 || '';
       const rawBuf = Buffer.from(zipBase64, 'base64');
       if (rawBuf.length < 22 || rawBuf.length > MAX_CHUNKED_ZIP_BYTES) {
-        return { ok: false, error: 'ZIP must be between 22 bytes and 100 MB.' };
+        return { ok: false, error: 'ZIP must be between 22 bytes and 500 MB.' };
       }
       fs.writeFileSync(tmpZip, rawBuf);
     }
 
     fs.mkdirSync(stageDir, { recursive: true });
-    const ext = await safeExtractZipToDir(tmpZip, stageDir, { maxUncompressedMb: 350 });
+    const ext = await safeExtractZipToDir(tmpZip, stageDir, { maxUncompressedMb: 1024 });
     if (!ext.ok) {
       return { ok: false, error: ext.error };
     }

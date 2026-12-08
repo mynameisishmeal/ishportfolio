@@ -19,7 +19,7 @@ import type { HostBuildPlan } from '@/lib/types';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
-const MAX_ADMIN_ZIP_BYTES = 100 * 1024 * 1024; // 100 MB (chunked)
+const MAX_ADMIN_ZIP_BYTES = 500 * 1024 * 1024; // 500 MB (chunked straight to Ubuntu 70 GB SSD)
 const MAX_CHUNK_BYTES = 4 * 1024 * 1024; // Fits safely under Vercel's 4.5 MB body limit
 const UPLOAD_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
 const JOB_ID_RE = /^job-[a-z0-9-]{8,48}$/;
@@ -262,7 +262,7 @@ export async function POST(request: Request) {
       const form = await request.formData();
       const mode = String(form.get('mode') || '').trim();
 
-      // 1.0 Chunked upload (<= 4 MB per chunk — works on Vercel's 4.5 MB limit for ZIPs up to 100 MB)
+      // 1.0 Chunked upload (<= 4 MB per chunk — works on Vercel's 4.5 MB limit for ZIPs up to 500 MB)
       if (mode === 'upload_chunk') {
         const uploadId = String(form.get('uploadId') || '').trim();
         const chunkIndex = Number(form.get('chunkIndex'));
@@ -272,7 +272,7 @@ export async function POST(request: Request) {
         if (!UPLOAD_ID_RE.test(uploadId)) {
           return NextResponse.json({ success: false, error: 'Invalid uploadId.' }, { status: 400 });
         }
-        if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 120) {
+        if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 300) {
           return NextResponse.json({ success: false, error: 'Invalid totalChunks.' }, { status: 400 });
         }
         if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
@@ -302,7 +302,7 @@ export async function POST(request: Request) {
             totalChunks,
             chunkBase64: chunkBuf.toString('base64'),
           },
-          30_000
+          45_000
         );
 
         if (!chunkRes.ok) {
@@ -341,7 +341,7 @@ export async function POST(request: Request) {
       }
       if (file.size <= 0 || file.size > MAX_ADMIN_ZIP_BYTES) {
         return NextResponse.json(
-          { success: false, error: 'ZIP file must be between 1 byte and 50 MB.' },
+          { success: false, error: 'ZIP file must be between 1 byte and 500 MB.' },
           { status: 400 }
         );
       }

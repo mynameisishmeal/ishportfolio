@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import VpnRegionSelect from '@/components/VpnRegionSelect';
 import { inspectZipWithBuildPlan, type ZipInspectionResult } from '@/lib/zip-inspector';
 import type { AdminDeployedApp } from '@/lib/types';
@@ -110,6 +110,92 @@ interface DeployedAdminAppLive extends AdminDeployedApp {
   liveStatus?: string;
 }
 
+interface ActiveTaskProgress {
+  title: string;
+  phase: 'uploading' | 'building' | 'done' | 'failed';
+  percent: number;
+  stageKey: 'upload' | 'extract' | 'build' | 'live';
+  stageLabel: string;
+  detail: string;
+  startedAt: number;
+  logText?: string;
+}
+
+function formatElapsed(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}:${String(rem).padStart(2, '0')}`;
+}
+
+function estimateBuildProgress(
+  stageRaw: string | undefined,
+  log: string | undefined
+): { percent: number; stageKey: 'extract' | 'build' | 'live'; stageLabel: string; detail: string } {
+  const stage = (stageRaw || 'starting').toLowerCase();
+  const text = log || '';
+
+  if (stage === 'done') {
+    return { percent: 100, stageKey: 'live', stageLabel: 'Live & Running', detail: 'Container updated and verified.' };
+  }
+  if (stage === 'restarting' || stage === 'starting_container') {
+    return { percent: 92, stageKey: 'live', stageLabel: 'Starting Container', detail: 'Switching traffic to updated app...' };
+  }
+  if (stage === 'starting' && text.includes('==> Starting container')) {
+    return { percent: 92, stageKey: 'live', stageLabel: 'Starting Container', detail: 'Launching Docker container...' };
+  }
+  if (stage === 'building') {
+    let pct = 52;
+    let detail = 'Building Docker image & compiling app...';
+    const layerMatches = Array.from(text.matchAll(/\[(?:[^\]]*?\s)?(\d+)\/(\d+)\]/g));
+    if (layerMatches.length > 0) {
+      const last = layerMatches[layerMatches.length - 1];
+      const cur = Number(last[1]);
+      const tot = Number(last[2]);
+      if (tot > 0 && cur >= 0 && cur <= tot) {
+        pct = Math.max(pct, Math.min(86, Math.round(45 + (cur / tot) * 40)));
+        detail = `Docker build step ${cur}/${tot}...`;
+      }
+    }
+    if (/exporting to image|writing image sha256|naming to docker\.io/i.test(text)) {
+      pct = Math.max(pct, 88);
+      detail = 'Finalizing Docker image layers...';
+    } else if (/Compiled successfully|Generating static pages/i.test(text)) {
+      pct = Math.max(pct, 82);
+      detail = 'Production bundle compiled — finalizing...';
+    } else if (/npm ci|npm install|pip install/i.test(text) && pct < 62) {
+      pct = 62;
+      detail = 'Installing runtime dependencies inside container...';
+    }
+    return { percent: pct, stageKey: 'build', stageLabel: 'Building on Ubuntu', detail };
+  }
+  if (stage === 'installing') {
+    return { percent: 44, stageKey: 'build', stageLabel: 'Installing Dependencies', detail: 'Installing packages on Ubuntu...' };
+  }
+  if (stage === 'detecting' || stage === 'checking_vpn' || stage === 'git_pull') {
+    return {
+      percent: 32,
+      stageKey: 'extract',
+      stageLabel:
+        stage === 'checking_vpn'
+          ? 'Verifying VPN Gateway'
+          : stage === 'git_pull'
+            ? 'Pulling Git Changes'
+            : 'Auto-Detecting Stack',
+      detail: 'Preparing runtime & build plan...',
+    };
+  }
+  if (stage === 'extracting') {
+    return {
+      percent: 18,
+      stageKey: 'extract',
+      stageLabel: 'Extracting Source ZIP',
+      detail: 'Unpacking source files (skipping node_modules/.next)...',
+    };
+  }
+  return { percent: 10, stageKey: 'extract', stageLabel: 'Starting Build Job', detail: 'Connected to Ubuntu Host Agent...' };
+}
+
 export default function AdminAppsManager() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -133,6 +219,8 @@ export default function AdminAppsManager() {
 
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState<string | null>(null);
+  const [activeTask, setActiveTask] = useState<ActiveTaskProgress | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [outputModal, setOutputModal] = useState<{
     title: string;
@@ -140,7 +228,11 @@ export default function AdminAppsManager() {
     live?: boolean;
     stage?: string;
     status?: 'running' | 'done' | 'failed';
+    percent?: number;
+    stageLabel?: string;
+    detail?: string;
   } | null>(null);
+  const logPreRef = useRef<HTMLPreElement | null>(null);
 
   const [kopiZip, setKopiZip] = useState<File | null>(null);
   const [mailboxZip, setMailboxZip] = useState<File | null>(null);
@@ -197,6 +289,25 @@ export default function AdminAppsManager() {
     void loadApps(false);
   }, [loadApps]);
 
+  // Tick elapsed timer while an upload or build is active
+  useEffect(() => {
+    if (!activeTask || (activeTask.phase !== 'uploading' && activeTask.phase !== 'building')) {
+      return;
+    }
+    setElapsedSec(Math.floor((Date.now() - activeTask.startedAt) / 1000));
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - activeTask.startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeTask?.phase, activeTask?.startedAt]);
+
+  // Auto-scroll live build terminal to bottom as logs stream in
+  useEffect(() => {
+    if (outputModal?.live && logPreRef.current) {
+      logPreRef.current.scrollTop = logPreRef.current.scrollHeight;
+    }
+  }, [outputModal?.text, outputModal?.live]);
+
   const readApiJson = async (res: Response): Promise<Record<string, unknown> | null> => {
     const raw = await res.text().catch(() => '');
     if (!raw) {
@@ -228,48 +339,129 @@ export default function AdminAppsManager() {
   };
 
   const uploadZipInChunks = async (
-    file: File
+    file: File,
+    taskTitle = 'Uploading ZIP'
   ): Promise<{ ok: true; uploadId: string } | { ok: false; error: string }> => {
-    const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB raw binary chunk (fits safely under Vercel's 4.5 MB limit)
-    if (file.size <= 0 || file.size > 100 * 1024 * 1024) {
-      return { ok: false, error: 'ZIP file must be between 1 byte and 100 MB.' };
+    const CHUNK_SIZE = 3 * 1024 * 1024; // 3 MB raw binary chunk (fits safely under Vercel's 4.5 MB limit)
+    const MAX_BYTES = 500 * 1024 * 1024; // 500 MB staged directly on Ubuntu's 70 GB SSD
+    const CONCURRENCY = 3;
+    if (file.size <= 0 || file.size > MAX_BYTES) {
+      return { ok: false, error: 'ZIP file must be between 1 byte and 500 MB.' };
     }
     const rand = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
     const uploadId = `adm_${rand}`.slice(0, 48);
     const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+    const totalMb = (file.size / (1024 * 1024)).toFixed(1);
+    const startedAt = Date.now();
 
-    for (let i = 0; i < totalChunks; i++) {
+    let nextIndex = 0;
+    let uploadedBytes = 0;
+    let completedChunks = 0;
+    let firstError: string | null = null;
+
+    setActiveTask({
+      title: taskTitle,
+      phase: 'uploading',
+      percent: 0,
+      stageKey: 'upload',
+      stageLabel: 'Uploading Archive to Ubuntu SSD',
+      detail: `0.0 / ${totalMb} MB (chunk 0/${totalChunks})`,
+      startedAt,
+    });
+
+    const uploadSingleChunk = async (i: number): Promise<void> => {
       const start = i * CHUNK_SIZE;
       const end = Math.min(file.size, start + CHUNK_SIZE);
-      const pct = Math.round(((i + 1) / totalChunks) * 100);
-      setUploadProgress(
-        totalChunks > 1
-          ? `Uploading ${pct}% (${i + 1}/${totalChunks})...`
-          : 'Uploading ZIP...'
-      );
+      const blob = file.slice(start, end);
 
-      const form = new FormData();
-      form.append('mode', 'upload_chunk');
-      form.append('uploadId', uploadId);
-      form.append('chunkIndex', String(i));
-      form.append('totalChunks', String(totalChunks));
-      form.append('chunk', file.slice(start, end), `${file.name}.part${i}`);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (firstError) return;
+        try {
+          const form = new FormData();
+          form.append('mode', 'upload_chunk');
+          form.append('uploadId', uploadId);
+          form.append('chunkIndex', String(i));
+          form.append('totalChunks', String(totalChunks));
+          form.append('chunk', blob, `${file.name}.part${i}`);
 
-      const res = await fetch('/api/admin/apps', { method: 'POST', body: form });
-      const data = await readApiJson(res);
-      if (!res.ok || !data?.success) {
-        setUploadProgress(null);
-        return {
-          ok: false,
-          error:
-            typeof data?.error === 'string'
-              ? data.error
-              : `Upload failed on chunk ${i + 1}/${totalChunks} (HTTP ${res.status}).`,
-        };
+          const res = await fetch('/api/admin/apps', { method: 'POST', body: form });
+          const data = await readApiJson(res);
+          if (res.ok && data?.success) {
+            uploadedBytes += blob.size;
+            completedChunks += 1;
+            const pct = Math.min(100, Math.round((uploadedBytes / file.size) * 100));
+            const doneMb = (uploadedBytes / (1024 * 1024)).toFixed(1);
+            setUploadProgress(
+              totalChunks > 1
+                ? `Uploading ${pct}% (${doneMb}/${totalMb} MB)...`
+                : 'Uploading ZIP...'
+            );
+            setActiveTask({
+              title: taskTitle,
+              phase: 'uploading',
+              percent: pct,
+              stageKey: 'upload',
+              stageLabel: 'Uploading Archive to Ubuntu SSD',
+              detail: `${doneMb} / ${totalMb} MB (chunk ${completedChunks}/${totalChunks})`,
+              startedAt,
+            });
+            return;
+          }
+
+          // Don't retry deterministic 4xx errors (e.g. 401/403/404 upgrade required)
+          if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+            firstError =
+              typeof data?.error === 'string'
+                ? data.error
+                : `Upload failed on chunk ${i + 1}/${totalChunks} (HTTP ${res.status}).`;
+            return;
+          }
+
+          if (attempt === 2) {
+            firstError =
+              typeof data?.error === 'string'
+                ? data.error
+                : `Upload failed on chunk ${i + 1}/${totalChunks} (HTTP ${res.status}).`;
+            return;
+          }
+        } catch {
+          if (attempt === 2) {
+            firstError = `Network error uploading chunk ${i + 1}/${totalChunks}.`;
+            return;
+          }
+        }
+        await new Promise(r => setTimeout(r, 800 * (attempt + 1)));
       }
-    }
+    };
+
+    setUploadProgress(
+      totalChunks > 1 ? `Uploading 0% (0.0/${totalMb} MB)...` : 'Uploading ZIP...'
+    );
+
+    const workerCount = Math.min(CONCURRENCY, totalChunks);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (!firstError) {
+        const idx = nextIndex++;
+        if (idx >= totalChunks) break;
+        await uploadSingleChunk(idx);
+      }
+    });
+    await Promise.all(workers);
 
     setUploadProgress(null);
+    if (firstError) {
+      setActiveTask(prev =>
+        prev
+          ? {
+              ...prev,
+              phase: 'failed',
+              stageLabel: 'Upload Failed',
+              detail: firstError || 'Upload interrupted.',
+            }
+          : null
+      );
+      return { ok: false, error: firstError };
+    }
     return { ok: true, uploadId };
   };
 
@@ -277,12 +469,27 @@ export default function AdminAppsManager() {
     jobId: string,
     title: string
   ): Promise<{ ok: boolean; message?: string; error?: string }> => {
+    const startedAt = Date.now();
+    const initialEst = estimateBuildProgress('starting', '');
+    setActiveTask({
+      title,
+      phase: 'building',
+      percent: initialEst.percent,
+      stageKey: initialEst.stageKey,
+      stageLabel: initialEst.stageLabel,
+      detail: initialEst.detail,
+      startedAt,
+      logText: 'Connected to Ubuntu build runner — streaming live output...\n',
+    });
     setOutputModal({
       title,
       text: 'Connected to Ubuntu build runner — streaming live output...\n',
       live: true,
       stage: 'starting',
       status: 'running',
+      percent: initialEst.percent,
+      stageLabel: initialEst.stageLabel,
+      detail: initialEst.detail,
     });
 
     const maxAttempts = 360; // up to 12 minutes @ 2s interval
@@ -303,7 +510,10 @@ export default function AdminAppsManager() {
                 ? data.error
                 : `Lost connection to build job (HTTP ${res.status}).`;
             setOutputModal(prev =>
-              prev ? { ...prev, live: false, status: 'failed', stage: 'failed' } : null
+              prev ? { ...prev, live: false, status: 'failed', stage: 'failed', detail: errMsg } : null
+            );
+            setActiveTask(prev =>
+              prev ? { ...prev, phase: 'failed', stageLabel: 'Build Disconnected', detail: errMsg } : null
             );
             return { ok: false, error: errMsg };
           }
@@ -318,13 +528,59 @@ export default function AdminAppsManager() {
           log?: string;
         };
 
-        setOutputModal({
+        const est = estimateBuildProgress(job.status === 'done' ? 'done' : job.stage, job.log);
+        const logText = job.log || 'Build running on Ubuntu...';
+
+        setActiveTask(prev => ({
           title,
-          text: job.log || 'Build running on Ubuntu...',
-          live: job.status === 'running',
-          stage: job.stage || job.status,
-          status: job.status,
-        });
+          phase: job.status === 'done' ? 'done' : job.status === 'failed' ? 'failed' : 'building',
+          percent: job.status === 'done' ? 100 : job.status === 'failed' ? prev?.percent || est.percent : Math.max(prev?.phase === 'building' ? prev.percent : 0, est.percent),
+          stageKey: job.status === 'done' ? 'live' : est.stageKey,
+          stageLabel:
+            job.status === 'done'
+              ? 'Build Completed'
+              : job.status === 'failed'
+                ? 'Build Failed'
+                : est.stageLabel,
+          detail:
+            job.status === 'done'
+              ? job.message || 'App rebuilt & restarted!'
+              : job.status === 'failed'
+                ? job.error || 'Build failed — inspect logs.'
+                : est.detail,
+          startedAt: prev?.startedAt || startedAt,
+          logText,
+        }));
+
+        setOutputModal(prev =>
+          prev
+            ? {
+                title,
+                text: logText,
+                live: job.status === 'running',
+                stage: job.stage || job.status,
+                status: job.status,
+                percent:
+                  job.status === 'done'
+                    ? 100
+                    : job.status === 'failed'
+                      ? prev.percent || est.percent
+                      : Math.max(prev.percent || 0, est.percent),
+                stageLabel:
+                  job.status === 'done'
+                    ? 'Build Completed'
+                    : job.status === 'failed'
+                      ? 'Build Failed'
+                      : est.stageLabel,
+                detail:
+                  job.status === 'done'
+                    ? job.message || 'App rebuilt & restarted!'
+                    : job.status === 'failed'
+                      ? job.error || 'Build failed'
+                      : est.detail,
+              }
+            : null
+        );
 
         if (job.status === 'done') {
           return { ok: true, message: job.message || `${title} completed!` };
@@ -338,6 +594,16 @@ export default function AdminAppsManager() {
           setOutputModal(prev =>
             prev ? { ...prev, live: false, status: 'failed', stage: 'failed' } : null
           );
+          setActiveTask(prev =>
+            prev
+              ? {
+                  ...prev,
+                  phase: 'failed',
+                  stageLabel: 'Polling Error',
+                  detail: 'Network error polling Ubuntu build progress.',
+                }
+              : null
+          );
           return { ok: false, error: 'Network error polling Ubuntu build progress.' };
         }
       }
@@ -345,6 +611,16 @@ export default function AdminAppsManager() {
 
     setOutputModal(prev =>
       prev ? { ...prev, live: false, status: 'failed', stage: 'timeout' } : null
+    );
+    setActiveTask(prev =>
+      prev
+        ? {
+            ...prev,
+            phase: 'failed',
+            stageLabel: 'Timed Out',
+            detail: 'Build still running after 12 minutes — check container logs.',
+          }
+        : null
     );
     return { ok: false, error: 'Build job still running after 12 minutes — check container logs.' };
   };
@@ -443,13 +719,13 @@ export default function AdminAppsManager() {
     setBusyKey('deploy-new-admin');
     setFeedback(null);
     try {
-      const uploaded = await uploadZipInChunks(newAppZip);
+      const appName = newAppName.trim() || newAppZip.name.replace(/\.zip$/i, '');
+      const uploaded = await uploadZipInChunks(newAppZip, `Deploy ${appName}`);
       if (!uploaded.ok) {
         setFeedback({ type: 'err', text: uploaded.error });
         return;
       }
 
-      const appName = newAppName.trim() || newAppZip.name.replace(/\.zip$/i, '');
       const res = await fetch('/api/admin/apps', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -500,7 +776,7 @@ export default function AdminAppsManager() {
     setBusyKey(`redeploy-${app.id}`);
     setFeedback(null);
     try {
-      const uploaded = await uploadZipInChunks(file);
+      const uploaded = await uploadZipInChunks(file, `Update ${app.name}`);
       if (!uploaded.ok) {
         setFeedback({ type: 'err', text: uploaded.error });
         return;
@@ -560,7 +836,7 @@ export default function AdminAppsManager() {
     setBusyKey(`${appId}-zip`);
     setFeedback(null);
     try {
-      const uploaded = await uploadZipInChunks(file);
+      const uploaded = await uploadZipInChunks(file, `Update ${appId}`);
       if (!uploaded.ok) {
         setFeedback({ type: 'err', text: uploaded.error });
         return;
@@ -650,6 +926,143 @@ export default function AdminAppsManager() {
           </button>
         </div>
       </div>
+
+      {/* Live Upload & Build Progress Bar Card */}
+      {activeTask ? (
+        <div
+          className={`rounded-2xl border p-4 space-y-3 transition-colors ${
+            activeTask.phase === 'done'
+              ? 'border-emerald-500/35 bg-emerald-500/[0.08]'
+              : activeTask.phase === 'failed'
+                ? 'border-rose-500/35 bg-rose-500/[0.08]'
+                : 'border-amber-400/35 bg-zinc-900/90'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
+                  activeTask.phase === 'done'
+                    ? 'bg-emerald-500/20 text-emerald-300'
+                    : activeTask.phase === 'failed'
+                      ? 'bg-rose-500/20 text-rose-300'
+                      : 'bg-amber-400/20 text-amber-300'
+                }`}
+              >
+                {activeTask.phase === 'uploading' || activeTask.phase === 'building' ? (
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-300" />
+                ) : null}
+                <span>
+                  {activeTask.phase === 'uploading'
+                    ? 'Uploading'
+                    : activeTask.phase === 'building'
+                      ? 'Building'
+                      : activeTask.phase === 'done'
+                        ? 'Complete'
+                        : 'Failed'}
+                </span>
+              </span>
+              <span className="text-xs font-bold text-zinc-100">{activeTask.title}</span>
+              <span className="text-[11px] text-zinc-400">· {activeTask.stageLabel}</span>
+            </div>
+
+            <div className="flex items-center gap-2.5">
+              <span className="font-mono-code text-xs font-bold text-amber-300">
+                {activeTask.percent}%
+              </span>
+              <span className="font-mono-code text-[11px] text-zinc-400">
+                {formatElapsed(elapsedSec)}
+              </span>
+              {activeTask.logText ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setOutputModal({
+                      title: activeTask.title,
+                      text: activeTask.logText || '',
+                      live: activeTask.phase === 'building',
+                      status:
+                        activeTask.phase === 'done'
+                          ? 'done'
+                          : activeTask.phase === 'failed'
+                            ? 'failed'
+                            : 'running',
+                      percent: activeTask.percent,
+                      stageLabel: activeTask.stageLabel,
+                      detail: activeTask.detail,
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-zinc-950 px-2.5 py-1 text-[11px] font-semibold text-zinc-200 hover:border-amber-400/50 cursor-pointer"
+                >
+                  <Terminal className="h-3 w-3 text-amber-300" />
+                  <span>Live Logs</span>
+                </button>
+              ) : null}
+              {activeTask.phase === 'done' || activeTask.phase === 'failed' ? (
+                <button
+                  type="button"
+                  onClick={() => setActiveTask(null)}
+                  className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-100 cursor-pointer"
+                  title="Dismiss"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          {/* Animated Progress Track */}
+          <div className="h-2.5 w-full overflow-hidden rounded-full bg-zinc-950/90 ring-1 ring-white/10">
+            <div
+              className={`h-full rounded-full transition-all duration-500 ease-out ${
+                activeTask.phase === 'done'
+                  ? 'bg-emerald-400'
+                  : activeTask.phase === 'failed'
+                    ? 'bg-rose-500'
+                    : 'bg-gradient-to-r from-amber-400 via-amber-300 to-emerald-400 animate-pulse'
+              }`}
+              style={{ width: `${Math.max(activeTask.phase === 'uploading' && activeTask.percent === 0 ? 3 : activeTask.percent, 3)}%` }}
+            />
+          </div>
+
+          {/* 4-Step Pipeline + Detail Line */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex flex-wrap items-center gap-2 font-mono-code text-[10px]">
+              {(
+                [
+                  { key: 'upload', label: '1. Upload' },
+                  { key: 'extract', label: '2. Extract' },
+                  { key: 'build', label: '3. Build' },
+                  { key: 'live', label: '4. Live' },
+                ] as const
+              ).map((step, idx) => {
+                const order = { upload: 0, extract: 1, build: 2, live: 3 };
+                const curIdx = activeTask.phase === 'done' ? 4 : order[activeTask.stageKey];
+                const isDone = idx < curIdx;
+                const isCurrent = idx === curIdx && activeTask.phase !== 'done';
+                return (
+                  <span
+                    key={step.key}
+                    className={`rounded-md px-2 py-0.5 ${
+                      isDone
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : isCurrent
+                          ? activeTask.phase === 'failed'
+                            ? 'bg-rose-500/20 font-semibold text-rose-300'
+                            : 'bg-amber-400/20 font-semibold text-amber-300'
+                          : 'bg-white/[0.04] text-zinc-500'
+                    }`}
+                  >
+                    {isDone ? '✓ ' : ''}
+                    {step.label}
+                  </span>
+                );
+              })}
+            </div>
+            <span className="font-mono-code text-[11px] text-zinc-300">{activeTask.detail}</span>
+          </div>
+        </div>
+      ) : null}
 
       {feedback ? (
         <div
@@ -796,9 +1209,11 @@ export default function AdminAppsManager() {
                       setNewAppScan(null);
                       if (f) {
                         if (!newAppName.trim()) setNewAppName(f.name.replace(/\.zip$/i, ''));
-                        const buf = new Uint8Array(await f.arrayBuffer());
-                        const scan = await inspectZipWithBuildPlan(buf);
-                        setNewAppScan(scan);
+                        if (f.size <= 60 * 1024 * 1024) {
+                          const buf = new Uint8Array(await f.arrayBuffer());
+                          const scan = await inspectZipWithBuildPlan(buf);
+                          setNewAppScan(scan);
+                        }
                       }
                     }}
                     className="text-[11px] text-zinc-300 file:mr-2 file:rounded-lg file:border-0 file:bg-zinc-900 file:px-3 file:py-1.5 file:text-[11px] file:font-semibold file:text-zinc-100 cursor-pointer"
@@ -817,6 +1232,14 @@ export default function AdminAppsManager() {
                   </span>
                 </button>
               </div>
+
+              {newAppZip && !newAppScan && newAppZip.size > 60 * 1024 * 1024 ? (
+                <p className="text-[11px] text-amber-300">
+                  Large ZIP ({(newAppZip.size / (1024 * 1024)).toFixed(1)} MB — max 500 MB): Ubuntu will
+                  stream chunks directly to disk, auto-skip <code>node_modules/</code> &amp;{' '}
+                  <code>.next/</code>, and auto-detect your framework &amp; runtime.
+                </p>
+              ) : null}
 
               {newAppScan ? (
                 !newAppScan.valid ? (
@@ -1722,7 +2145,37 @@ export default function AdminAppsManager() {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <pre className="font-mono-code max-h-[65vh] overflow-auto whitespace-pre-wrap break-words p-4 text-[11px] leading-relaxed text-[#e5e7eb]">
+            {typeof outputModal.percent === 'number' ? (
+              <div className="border-b border-white/10 bg-[#101217] px-4 py-2.5 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span className="font-semibold text-[#f5f5f7]">
+                    {outputModal.stageLabel || 'Building...'}
+                    {outputModal.detail ? (
+                      <span className="ml-2 font-normal text-[#9ca3af]">{outputModal.detail}</span>
+                    ) : null}
+                  </span>
+                  <span className="font-mono-code font-bold text-[#fbbf24]">
+                    {outputModal.percent}% · {formatElapsed(elapsedSec)}
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-[#1f232c]">
+                  <div
+                    className={`h-full rounded-full transition-all duration-500 ease-out ${
+                      outputModal.status === 'done'
+                        ? 'bg-[#34d399]'
+                        : outputModal.status === 'failed'
+                          ? 'bg-[#fb7185]'
+                          : 'bg-gradient-to-r from-[#fbbf24] to-[#34d399] animate-pulse'
+                    }`}
+                    style={{ width: `${Math.max(outputModal.percent, 4)}%` }}
+                  />
+                </div>
+              </div>
+            ) : null}
+            <pre
+              ref={logPreRef}
+              className="font-mono-code max-h-[65vh] overflow-auto whitespace-pre-wrap break-words p-4 text-[11px] leading-relaxed text-[#e5e7eb]"
+            >
               {outputModal.text}
             </pre>
           </div>
