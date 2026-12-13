@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import VpnRegionSelect from '@/components/VpnRegionSelect';
+import LoadingScreen from '@/components/LoadingScreen';
 import { inspectZipWithBuildPlan, type ZipInspectionResult } from '@/lib/zip-inspector';
 import type { AdminDeployedApp } from '@/lib/types';
 import {
@@ -880,9 +881,11 @@ export default function AdminAppsManager() {
 
   if (loading) {
     return (
-      <div className="py-12 text-center text-sm text-zinc-400">
-        Loading private admin server apps from Ubuntu...
-      </div>
+      <LoadingScreen
+        variant="inline"
+        label="Loading My Server Apps..."
+        detail="Querying Ubuntu Host Agent & Docker"
+      />
     );
   }
 
@@ -2115,6 +2118,7 @@ export default function AdminAppsManager() {
       {outputModal ? (
         <div
           data-modal-open="true"
+          data-live-console={outputModal.live ? 'true' : undefined}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
         >
           <div className="w-full max-w-3xl overflow-hidden rounded-2xl border border-white/15 bg-[#0c0d10] shadow-2xl">

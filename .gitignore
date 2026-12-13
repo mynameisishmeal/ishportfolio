@@ -12,10 +12,19 @@ public/uploads/
 # Local Reference Projects & Archives (contains separate .env files & large ZIPs)
 Project/
 
-# Environment Variables
+# Environment Variables & Secrets
 .env
 .env.*
+*.env
 !.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+expressvpn-login.txt
+*.zip
 
 # Vercel & Testing Artifacts
 .vercel

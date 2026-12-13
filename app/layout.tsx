@@ -1,3 +1,4 @@
+import React, { Suspense } from 'react';
 import type { Metadata, Viewport } from 'next';
 import './globals.css';
 import { StoreProvider } from '@/context/StoreContext';
@@ -5,6 +6,7 @@ import CartDrawer from '@/components/CartDrawer';
 import OrderReceiptModal from '@/components/OrderReceiptModal';
 import PaystackReturnHandler from '@/components/PaystackReturnHandler';
 import AccountAuthModal from '@/components/AccountAuthModal';
+import GlobalLoadingOverlay from '@/components/GlobalLoadingOverlay';
 import {
   getBankTransferConfig,
   getGoogleAuthConfig,
@@ -134,6 +136,9 @@ export default async function RootLayout({
           <OrderReceiptModal />
           <AccountAuthModal />
           <PaystackReturnHandler />
+          <Suspense fallback={null}>
+            <GlobalLoadingOverlay />
+          </Suspense>
         </StoreProvider>
       </body>
     </html>

@@ -157,6 +157,8 @@ export function HostOverviewTab({
     }
   };
 
+  const isUnreachable = !agent.connected && agent.activeConfigured;
+
   return (
     <div className="space-y-6">
       {/* Connection Status Banner */}
@@ -164,7 +166,9 @@ export function HostOverviewTab({
         className={`rounded-2xl border p-5 ${
           agent.connected
             ? 'border-emerald-500/30 bg-emerald-500/10'
-            : 'border-amber-400/30 bg-amber-400/10'
+            : isUnreachable
+              ? 'border-red-500/30 bg-red-500/10'
+              : 'border-amber-400/30 bg-amber-400/10'
         }`}
       >
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -172,23 +176,31 @@ export function HostOverviewTab({
             <div className="flex items-center gap-2 text-sm font-bold text-zinc-100">
               {agent.connected ? (
                 <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+              ) : isUnreachable ? (
+                <AlertTriangle className="h-4 w-4 text-red-400" />
               ) : (
                 <AlertTriangle className="h-4 w-4 text-amber-300" />
               )}
-              <span>
+              <span className={isUnreachable ? 'text-red-300' : undefined}>
                 {agent.connected
                   ? `Ubuntu Host Online (${agent.health?.hostname || 'ubuntu'})`
-                  : agent.activeConfigured
+                  : isUnreachable
                     ? 'Ubuntu Host Agent Unreachable'
                     : 'Ubuntu Host Agent Not Connected Yet'}
               </span>
               {agent.fromEnv ? (
-                <span className="rounded-md border border-emerald-400/30 bg-emerald-400/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
-                  Active via .env
+                <span
+                  className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold ${
+                    agent.connected
+                      ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-300'
+                      : 'border-red-500/30 bg-red-500/10 text-red-300'
+                  }`}
+                >
+                  {agent.connected ? 'Active via .env' : 'Configured via .env'}
                 </span>
               ) : null}
             </div>
-            <p className="text-xs text-zinc-300">
+            <p className={`text-xs ${isUnreachable ? 'text-red-300' : 'text-zinc-300'}`}>
               {agent.connected
                 ? `Connected via Cloudflare Tunnel (${agent.activeBaseUrl}) · ${agent.health?.os || 'Ubuntu'} · Uptime ${formatUptime(agent.health?.uptimeSeconds)}`
                 : agent.error ||
