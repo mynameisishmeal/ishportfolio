@@ -175,14 +175,18 @@ export default function HostRequestsManager({
   const [deployingId, setDeployingId] = useState<string | null>(null);
   const [deployFeedback, setDeployFeedback] = useState<Record<string, string>>({});
 
-  const loadData = useCallback(async (quiet = false) => {
+  const loadData = useCallback(async (quiet = false, background = false) => {
     if (!quiet) setLoading(true);
     else setRefreshing(true);
 
+    const reqInit: RequestInit = background
+      ? { cache: 'no-store', headers: { 'x-skip-global-loader': '1' } }
+      : { cache: 'no-store' };
+
     try {
       const [res, ctrlRes] = await Promise.all([
-        fetch('/api/admin/host', { cache: 'no-store' }),
-        fetch('/api/admin/host/control', { cache: 'no-store' }),
+        fetch('/api/admin/host', reqInit),
+        fetch('/api/admin/host/control', reqInit),
       ]);
       const [data, ctrlJson] = await Promise.all([
         res.json().catch(() => null),
@@ -245,7 +249,7 @@ export default function HostRequestsManager({
   useEffect(() => {
     void loadData(false);
     const timer = window.setInterval(() => {
-      void loadData(true);
+      void loadData(true, true);
     }, 10000);
     return () => window.clearInterval(timer);
   }, [loadData]);

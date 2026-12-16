@@ -1517,10 +1517,11 @@ export function HostDomainsTab({
   const [renewingId, setRenewingId] = useState<string | null>(null);
   const [poolMsg, setPoolMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  const loadPool = async (forceCheck = false) => {
+  const loadPool = async (forceCheck = false, background = false) => {
     try {
       const r = await fetch(`/api/admin/host/domain-pool${forceCheck ? '?check=1' : ''}`, {
         cache: 'no-store',
+        ...(background ? { headers: { 'x-skip-global-loader': '1' } } : {}),
       });
       const d = await r.json().catch(() => null);
       if (r.ok && d?.success) setPoolDomains(Array.isArray(d.domains) ? d.domains : []);
@@ -1530,7 +1531,7 @@ export function HostDomainsTab({
   useEffect(() => {
     void loadPool(false);
     const timer = window.setInterval(() => {
-      void loadPool(false);
+      void loadPool(false, true);
     }, 60_000);
     return () => window.clearInterval(timer);
   }, []);

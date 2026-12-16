@@ -123,7 +123,7 @@ export default function GlobalLoadingOverlay() {
 
   const [navLoading, setNavLoading] = useState<LoaderMessage | null>(null);
   const [fetchPending, setFetchPending] = useState(false);
-  const [showFullOverlay, setShowFullOverlay] = useState(false);
+  const [showFetchToast, setShowFetchToast] = useState(false);
   const [manualLoading, setManualLoading] = useState<LoaderMessage | null>(null);
   const [fetchMessage, setFetchMessage] = useState<LoaderMessage>({
     label: 'Loading...',
@@ -203,7 +203,7 @@ export default function GlobalLoadingOverlay() {
     };
   }, []);
 
-  // Intercept same-origin interactive API fetches to surface loading bar & full overlay when > 280ms
+  // Intercept same-origin interactive API fetches to surface top bar & non-blocking toast when > 280ms
   useEffect(() => {
     const originalFetch = window.fetch.bind(window);
 
@@ -220,11 +220,11 @@ export default function GlobalLoadingOverlay() {
       if (activeCountRef.current === 1 && !showTimerRef.current) {
         showTimerRef.current = window.setTimeout(() => {
           showTimerRef.current = null;
-          // Don't cover an active streaming Live Build Console modal
+          // Don't distract from an active streaming Live Build Console modal
           const hasLiveConsole = Boolean(document.querySelector('[data-live-console="true"]'));
           if (activeCountRef.current > 0 && !hasLiveConsole) {
             shownAtRef.current = Date.now();
-            setShowFullOverlay(true);
+            setShowFetchToast(true);
           }
         }, 280);
       }
@@ -245,7 +245,7 @@ export default function GlobalLoadingOverlay() {
       hideTimerRef.current = window.setTimeout(() => {
         hideTimerRef.current = null;
         if (activeCountRef.current === 0) {
-          setShowFullOverlay(false);
+          setShowFetchToast(false);
         }
       }, remaining);
     };
@@ -271,7 +271,8 @@ export default function GlobalLoadingOverlay() {
     };
   }, []);
 
-  const activeFull = manualLoading || navLoading || (showFullOverlay ? fetchMessage : null);
+  const activeFull = manualLoading || navLoading;
+  const activeToast = !activeFull && showFetchToast ? fetchMessage : null;
 
   return (
     <>
@@ -285,9 +286,14 @@ export default function GlobalLoadingOverlay() {
         </div>
       ) : null}
 
-      {/* Full-screen frosted glass loading screen during route transitions & active loading */}
+      {/* Full-screen frosted glass loading screen during route transitions & explicit blocking loads */}
       {activeFull ? (
         <LoadingScreen label={activeFull.label} detail={activeFull.detail} variant="fullscreen" />
+      ) : null}
+
+      {/* Non-blocking corner toast for in-flight API requests */}
+      {activeToast ? (
+        <LoadingScreen label={activeToast.label} detail={activeToast.detail} variant="toast" />
       ) : null}
     </>
   );

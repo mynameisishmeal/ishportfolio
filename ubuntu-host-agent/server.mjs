@@ -2090,17 +2090,19 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
 
   setStage('starting');
   emitLog(`==> Starting container ${containerName}...\n`);
-  const memLimit = plan.isBrowserWorkload
+  // Only HMAC-verified Admin deploys (body.adminOwned === true) can unlock elevated browser limits
+  const allowBrowserProfile = Boolean(body?.adminOwned) && Boolean(plan.isBrowserWorkload);
+  const memLimit = allowBrowserProfile
     ? '1536m'
     : plan.needsDockerBuild && !plan.isStaticSpa
       ? '512m'
       : '256m';
-  const cpuLimit = plan.isBrowserWorkload
+  const cpuLimit = allowBrowserProfile
     ? '1.5'
     : plan.needsDockerBuild && !plan.isStaticSpa
       ? '0.75'
       : '0.5';
-  const pidsLimit = plan.isBrowserWorkload ? '512' : '128';
+  const pidsLimit = allowBrowserProfile ? '512' : '128';
 
   const dockerArgs = [
     'run', '-d',
@@ -2113,13 +2115,16 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
     `--pids-limit=${pidsLimit}`,
   ];
 
-  if (plan.isBrowserWorkload) {
+  if (allowBrowserProfile) {
     dockerArgs.push('--shm-size=512m');
-    emitLog(`==> Browser workload profile enabled (RAM ${memLimit}, CPU ${cpuLimit}, PIDs ${pidsLimit}, /dev/shm 512m).\n`);
+    emitLog(`==> Admin browser workload profile enabled (RAM ${memLimit}, CPU ${cpuLimit}, PIDs ${pidsLimit}, /dev/shm 512m).\n`);
   }
 
-  if (plan.usesPersistentData) {
-    fs.mkdirSync(TENANT_DATA_DIR, { recursive: true });
+  if (Boolean(body?.adminOwned) && plan.usesPersistentData) {
+    fs.mkdirSync(TENANT_DATA_DIR, { recursive: true, mode: 0o700 });
+    try {
+      fs.chmodSync(TENANT_DATA_DIR, 0o700);
+    } catch {}
     const persistentDataDir = path.resolve(TENANT_DATA_DIR, slug);
     if (persistentDataDir.startsWith(path.resolve(TENANT_DATA_DIR) + path.sep)) {
       fs.mkdirSync(persistentDataDir, { recursive: true });
@@ -3495,6 +3500,14 @@ const tenantRouter = http.createServer((req, res) => {
 
 // WebSocket upgrade tunneling for hosted tenant apps (Cloudflare Tunnel -> 127.0.0.1:4191 -> container)
 tenantRouter.on('upgrade', (req, clientSocket, head) => {
+  const upgradeHdr = String(req.headers.upgrade || '').trim().toLowerCase();
+  const reqUrl = String(req.url || '/');
+  if (upgradeHdr !== 'websocket' || /[\r\n\0]/.test(reqUrl)) {
+    clientSocket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+    clientSocket.destroy();
+    return;
+  }
+
   const rawHost = String(req.headers.host || '').split(':')[0].trim().toLowerCase();
   const routes = loadTenantRoutes();
   const target = routes[rawHost];
@@ -3506,13 +3519,14 @@ tenantRouter.on('upgrade', (req, clientSocket, head) => {
   }
 
   const upstream = net.connect(Number(target.port), target.host || '127.0.0.1', () => {
-    const headerLines = [`${req.method || 'GET'} ${req.url || '/'} HTTP/${req.httpVersion || '1.1'}`];
+    const headerLines = [`${req.method || 'GET'} ${reqUrl} HTTP/${req.httpVersion || '1.1'}`];
     let hasForwardedHost = false;
     let hasForwardedProto = false;
     const rawHeaders = req.rawHeaders || [];
     for (let i = 0; i < rawHeaders.length; i += 2) {
-      const k = rawHeaders[i];
-      const v = rawHeaders[i + 1] ?? '';
+      const k = String(rawHeaders[i] || '');
+      const v = String(rawHeaders[i + 1] ?? '');
+      if (/[\r\n\0]/.test(k) || /[\r\n\0]/.test(v)) continue;
       const kl = k.toLowerCase();
       if (kl === 'x-forwarded-host') hasForwardedHost = true;
       if (kl === 'x-forwarded-proto') hasForwardedProto = true;
@@ -3533,6 +3547,8 @@ tenantRouter.on('upgrade', (req, clientSocket, head) => {
     if (!clientSocket.destroyed) clientSocket.destroy();
   };
 
+  upstream.setTimeout(3600_000, cleanup);
+  clientSocket.setTimeout(3600_000, cleanup);
   upstream.on('error', () => {
     if (!clientSocket.destroyed) {
       try {

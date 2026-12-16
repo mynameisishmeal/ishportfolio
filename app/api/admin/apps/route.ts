@@ -401,6 +401,7 @@ export async function POST(request: Request) {
             zipBase64: buf.toString('base64'),
             hostname,
             vpnProfile,
+            adminOwned: true,
           },
           300_000
         );
@@ -611,6 +612,7 @@ export async function POST(request: Request) {
           uploadId,
           hostname,
           vpnProfile,
+          adminOwned: true,
           async: true,
           meta: { existingId, name: rawName, slug, hostname, vpnProfile, fileName },
         },
