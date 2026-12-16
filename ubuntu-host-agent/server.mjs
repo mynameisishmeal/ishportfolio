@@ -13,6 +13,7 @@
  */
 
 import http from 'node:http';
+import net from 'node:net';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import fs from 'node:fs';
@@ -34,6 +35,7 @@ const MAX_CHUNKED_ZIP_BYTES = 500 * 1024 * 1024; // 500 MB total assembled ZIP v
 const TENANT_BASE_DIR = '/home/ab/hosted-tenants';
 const ROUTES_FILE = path.join(TENANT_BASE_DIR, 'routes.json');
 const CHUNK_UPLOAD_DIR = path.join(TENANT_BASE_DIR, '.uploads'); // Stored on 70 GB SSD, not /tmp RAM tmpfs
+const TENANT_DATA_DIR = path.join(TENANT_BASE_DIR, '.data'); // Persistent /data mounts preserved across redeploys
 const UPLOAD_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
 const JOB_ID_RE = /^job-[a-z0-9-]{8,48}$/;
 const MAX_CLOCK_SKEW_SECONDS = 60;
@@ -1427,8 +1429,14 @@ function detectTenantBuildPlan(tenantDir) {
     const dfText = safeReadText(path.join(tenantDir, 'Dockerfile'));
     const exposeMatch = dfText.match(/^\s*EXPOSE\s+(\d{2,5})/im);
     const exposedPort = exposeMatch ? Number(exposeMatch[1]) : exists('package.json') ? 3000 : 8080;
+    const isBrowserWorkload =
+      /ish\.profile\s*=\s*["']?browser["']?|chromium|brave-browser|google-chrome|playwright|puppeteer|xvfb/i.test(
+        dfText
+      );
+    const usesPersistentData =
+      /^\s*VOLUME\s+.*\/data\b/im.test(dfText) || /APP_DATA_DIR\s*=\s*["']?\/data\b/i.test(dfText);
     return {
-      framework: 'Custom Docker App',
+      framework: isBrowserWorkload ? 'Custom Docker App (Browser)' : 'Custom Docker App',
       runtime: 'docker',
       runtimeVersion: 'custom',
       versionSource: 'Dockerfile',
@@ -1440,6 +1448,8 @@ function detectTenantBuildPlan(tenantDir) {
       containerPort: exposedPort >= 1 && exposedPort <= 65535 ? exposedPort : 8080,
       needsDockerBuild: true,
       useExistingDockerfile: true,
+      isBrowserWorkload,
+      usesPersistentData,
     };
   }
 
@@ -2080,8 +2090,17 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
 
   setStage('starting');
   emitLog(`==> Starting container ${containerName}...\n`);
-  const memLimit = plan.needsDockerBuild && !plan.isStaticSpa ? '512m' : '256m';
-  const cpuLimit = plan.needsDockerBuild && !plan.isStaticSpa ? '0.75' : '0.5';
+  const memLimit = plan.isBrowserWorkload
+    ? '1536m'
+    : plan.needsDockerBuild && !plan.isStaticSpa
+      ? '512m'
+      : '256m';
+  const cpuLimit = plan.isBrowserWorkload
+    ? '1.5'
+    : plan.needsDockerBuild && !plan.isStaticSpa
+      ? '0.75'
+      : '0.5';
+  const pidsLimit = plan.isBrowserWorkload ? '512' : '128';
 
   const dockerArgs = [
     'run', '-d',
@@ -2091,8 +2110,27 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
     '--security-opt=no-new-privileges:true',
     `--memory=${memLimit}`,
     `--cpus=${cpuLimit}`,
-    '--pids-limit=128',
+    `--pids-limit=${pidsLimit}`,
   ];
+
+  if (plan.isBrowserWorkload) {
+    dockerArgs.push('--shm-size=512m');
+    emitLog(`==> Browser workload profile enabled (RAM ${memLimit}, CPU ${cpuLimit}, PIDs ${pidsLimit}, /dev/shm 512m).\n`);
+  }
+
+  if (plan.usesPersistentData) {
+    fs.mkdirSync(TENANT_DATA_DIR, { recursive: true });
+    const persistentDataDir = path.resolve(TENANT_DATA_DIR, slug);
+    if (persistentDataDir.startsWith(path.resolve(TENANT_DATA_DIR) + path.sep)) {
+      fs.mkdirSync(persistentDataDir, { recursive: true });
+      try {
+        // Required when container runs with --cap-drop=ALL (no CAP_DAC_OVERRIDE)
+        fs.chmodSync(persistentDataDir, 0o777);
+      } catch {}
+      dockerArgs.push('-v', `${persistentDataDir}:/data`, '-e', 'APP_DATA_DIR=/data');
+      emitLog(`==> Mounted persistent data volume ${persistentDataDir} -> /data (preserved across redeploys).\n`);
+    }
+  }
 
   if (mountTarget) {
     dockerArgs.push('-v', `${tenantDir}:${mountTarget}`);
@@ -3101,6 +3139,12 @@ async function handleAdminAppsAction(res, body) {
           fs.rmSync(tenantDir, { recursive: true, force: true });
         } catch {}
       }
+      const tenantDataDir = path.resolve(TENANT_DATA_DIR, slug);
+      if (tenantDataDir.startsWith(path.resolve(TENANT_DATA_DIR) + path.sep)) {
+        try {
+          fs.rmSync(tenantDataDir, { recursive: true, force: true });
+        } catch {}
+      }
       try {
         const routes = loadTenantRoutes();
         let changed = false;
@@ -3431,7 +3475,7 @@ const tenantRouter = http.createServer((req, res) => {
         'x-forwarded-host': req.headers.host || rawHost,
         'x-forwarded-proto': req.headers['x-forwarded-proto'] || 'https',
       },
-      timeout: 30000,
+      timeout: 60000,
     },
     proxyRes => {
       res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
@@ -3447,6 +3491,59 @@ const tenantRouter = http.createServer((req, res) => {
   });
 
   req.pipe(proxyReq);
+});
+
+// WebSocket upgrade tunneling for hosted tenant apps (Cloudflare Tunnel -> 127.0.0.1:4191 -> container)
+tenantRouter.on('upgrade', (req, clientSocket, head) => {
+  const rawHost = String(req.headers.host || '').split(':')[0].trim().toLowerCase();
+  const routes = loadTenantRoutes();
+  const target = routes[rawHost];
+
+  if (!target || !target.port) {
+    clientSocket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+    clientSocket.destroy();
+    return;
+  }
+
+  const upstream = net.connect(Number(target.port), target.host || '127.0.0.1', () => {
+    const headerLines = [`${req.method || 'GET'} ${req.url || '/'} HTTP/${req.httpVersion || '1.1'}`];
+    let hasForwardedHost = false;
+    let hasForwardedProto = false;
+    const rawHeaders = req.rawHeaders || [];
+    for (let i = 0; i < rawHeaders.length; i += 2) {
+      const k = rawHeaders[i];
+      const v = rawHeaders[i + 1] ?? '';
+      const kl = k.toLowerCase();
+      if (kl === 'x-forwarded-host') hasForwardedHost = true;
+      if (kl === 'x-forwarded-proto') hasForwardedProto = true;
+      headerLines.push(`${k}: ${v}`);
+    }
+    if (!hasForwardedHost) headerLines.push(`X-Forwarded-Host: ${req.headers.host || rawHost}`);
+    if (!hasForwardedProto) headerLines.push('X-Forwarded-Proto: https');
+
+    upstream.write(`${headerLines.join('\r\n')}\r\n\r\n`);
+    if (head && head.length > 0) upstream.write(head);
+
+    upstream.pipe(clientSocket);
+    clientSocket.pipe(upstream);
+  });
+
+  const cleanup = () => {
+    if (!upstream.destroyed) upstream.destroy();
+    if (!clientSocket.destroyed) clientSocket.destroy();
+  };
+
+  upstream.on('error', () => {
+    if (!clientSocket.destroyed) {
+      try {
+        clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+      } catch {}
+    }
+    cleanup();
+  });
+  clientSocket.on('error', cleanup);
+  upstream.on('close', cleanup);
+  clientSocket.on('close', cleanup);
 });
 
 tenantRouter.listen(ROUTER_PORT, BIND_HOST, () => {
