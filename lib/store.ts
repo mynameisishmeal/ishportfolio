@@ -3110,6 +3110,8 @@ export async function upsertAdminDeployedApp(input: {
   internalPort?: number | null;
   egressMode?: 'direct' | 'vpn';
   vpnProfile?: string;
+  envCount?: number;
+  envKeys?: string[];
   buildPlan?: HostBuildPlan;
 }): Promise<AdminDeployedApp> {
   const db = await readyDb();
@@ -3132,6 +3134,8 @@ export async function upsertAdminDeployedApp(input: {
     ...(input.internalPort !== undefined ? { internalPort: input.internalPort } : {}),
     egressMode: input.egressMode === 'vpn' ? 'vpn' : 'direct',
     ...(input.vpnProfile?.trim() ? { vpnProfile: input.vpnProfile.trim().toLowerCase() } : {}),
+    ...(typeof input.envCount === 'number' ? { envCount: input.envCount } : {}),
+    ...(Array.isArray(input.envKeys) ? { envKeys: input.envKeys } : {}),
     ...(input.buildPlan ? { buildPlan: input.buildPlan } : {}),
     lastDeployedAt: now,
     createdAt: existing?.createdAt || now,
@@ -3140,6 +3144,18 @@ export async function upsertAdminDeployedApp(input: {
 
   await col.updateOne({ id }, { $set: doc }, { upsert: true });
   return doc;
+}
+
+export async function updateAdminDeployedAppEnvMeta(
+  id: string,
+  envCount: number,
+  envKeys: string[]
+): Promise<void> {
+  const db = await readyDb();
+  await db.collection<AdminDeployedApp>('admin_deployed_apps').updateOne(
+    { id: id.trim() },
+    { $set: { envCount, envKeys, updatedAt: new Date().toISOString() } }
+  );
 }
 
 export async function deleteAdminDeployedApp(id: string): Promise<{ ok: boolean }> {

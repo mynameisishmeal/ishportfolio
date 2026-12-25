@@ -251,6 +251,8 @@ export interface AdminDeployedApp {
   internalPort?: number | null;
   egressMode: 'direct' | 'vpn';
   vpnProfile?: string;
+  envCount?: number;
+  envKeys?: string[];
   buildPlan?: HostBuildPlan;
   lastDeployedAt: string;
   createdAt: string;

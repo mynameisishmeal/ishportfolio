@@ -39,6 +39,7 @@ export async function POST(request: Request) {
 
     const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
     const requestId = typeof body?.requestId === 'string' ? body.requestId.trim() : '';
+    const envText = typeof body?.envText === 'string' ? body.envText : undefined;
     if (!requestId) {
       return NextResponse.json({ success: false, error: 'Missing requestId.' }, { status: 400 });
     }
@@ -200,6 +201,7 @@ export async function POST(request: Request) {
           stackType,
           zipBase64,
           hostname,
+          ...(envText !== undefined ? { envText } : {}),
           vpnProfile: reqDoc.egressMode === 'vpn' ? (reqDoc.vpnCountry || '').toLowerCase() : '',
         },
         300_000

@@ -13,13 +13,17 @@ import {
   CheckCircle2,
   Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   GitBranch,
   Hammer,
+  KeyRound,
   Lock,
   Play,
   Plus,
   RefreshCw,
   RotateCw,
+  Save,
   Shield,
   Square,
   Terminal,
@@ -122,6 +126,25 @@ interface ActiveTaskProgress {
   logText?: string;
 }
 
+function summarizeEnvText(raw: string): { count: number; error: string } {
+  if (!raw.trim()) return { count: 0, error: '' };
+  const keys = new Set<string>();
+  const lines = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (!t || t.startsWith('#')) continue;
+    const body = t.startsWith('export ') ? t.slice(7).trim() : t;
+    const eq = body.indexOf('=');
+    if (eq <= 0) return { count: keys.size, error: `Line ${i + 1}: expected KEY=VALUE` };
+    const k = body.slice(0, eq).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k)) {
+      return { count: keys.size, error: `Line ${i + 1}: invalid key "${k}"` };
+    }
+    keys.add(k);
+  }
+  return { count: keys.size, error: '' };
+}
+
 function formatElapsed(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));
   const m = Math.floor(s / 60);
@@ -214,9 +237,19 @@ export default function AdminAppsManager() {
   const [newSubdomain, setNewSubdomain] = useState('');
   const [newBaseDomain, setNewBaseDomain] = useState('');
   const [newVpnProfile, setNewVpnProfile] = useState('');
+  const [newEnvText, setNewEnvText] = useState('');
   const [newAppZip, setNewAppZip] = useState<File | null>(null);
   const [newAppScan, setNewAppScan] = useState<ZipInspectionResult | null>(null);
   const [redeployFiles, setRedeployFiles] = useState<Record<string, File | null>>({});
+
+  const [envModal, setEnvModal] = useState<{
+    app: DeployedAdminAppLive;
+    text: string;
+    loading: boolean;
+    saving: boolean;
+    masked: boolean;
+    error: string;
+  } | null>(null);
 
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState<string | null>(null);
@@ -707,6 +740,11 @@ export default function AdminAppsManager() {
       setFeedback({ type: 'err', text: newAppScan.error || 'Invalid ZIP archive.' });
       return;
     }
+    const envCheck = summarizeEnvText(newEnvText);
+    if (envCheck.error) {
+      setFeedback({ type: 'err', text: `Invalid .env: ${envCheck.error}` });
+      return;
+    }
 
     const cleanSub = newSubdomain.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
     const fullHostname = cleanSub
@@ -738,6 +776,7 @@ export default function AdminAppsManager() {
           name: appName,
           hostname: fullHostname,
           vpnProfile: newVpnProfile,
+          ...(newEnvText.trim() ? { envText: newEnvText } : {}),
         }),
       });
       const data = await readApiJson(res);
@@ -755,6 +794,7 @@ export default function AdminAppsManager() {
         setNewAppName('');
         setNewSubdomain('');
         setNewVpnProfile('');
+        setNewEnvText('');
         setNewAppZip(null);
         setNewAppScan(null);
         setShowDeployForm(false);
@@ -821,6 +861,96 @@ export default function AdminAppsManager() {
     } finally {
       setUploadProgress(null);
       setBusyKey(null);
+    }
+  };
+
+  const openEnvModal = async (app: DeployedAdminAppLive) => {
+    setEnvModal({ app, text: '', loading: true, saving: false, masked: true, error: '' });
+    try {
+      const res = await fetch('/api/admin/apps', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          appId: 'custom',
+          action: 'get_env',
+          containerName: app.containerName,
+        }),
+      });
+      const data = await readApiJson(res);
+      if (!res.ok || !data?.success) {
+        setEnvModal(prev =>
+          prev
+            ? {
+                ...prev,
+                loading: false,
+                error: typeof data?.error === 'string' ? data.error : 'Could not load .env from Ubuntu host.',
+              }
+            : null
+        );
+        return;
+      }
+      setEnvModal(prev =>
+        prev
+          ? {
+              ...prev,
+              loading: false,
+              text: typeof data.envText === 'string' ? data.envText : '',
+            }
+          : null
+      );
+    } catch {
+      setEnvModal(prev =>
+        prev ? { ...prev, loading: false, error: 'Network error loading .env.' } : null
+      );
+    }
+  };
+
+  const handleSaveEnvModal = async () => {
+    if (!envModal) return;
+    const check = summarizeEnvText(envModal.text);
+    if (check.error) {
+      setEnvModal(prev => (prev ? { ...prev, error: check.error } : null));
+      return;
+    }
+    setEnvModal(prev => (prev ? { ...prev, saving: true, error: '' } : null));
+    try {
+      const res = await fetch('/api/admin/apps', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          appId: 'custom',
+          action: 'set_env',
+          containerName: envModal.app.containerName,
+          deployedAppId: envModal.app.id,
+          envText: envModal.text,
+        }),
+      });
+      const data = await readApiJson(res);
+      if (!res.ok || !data?.success) {
+        setEnvModal(prev =>
+          prev
+            ? {
+                ...prev,
+                saving: false,
+                error: typeof data?.error === 'string' ? data.error : 'Failed saving .env variables.',
+              }
+            : null
+        );
+        return;
+      }
+      setFeedback({
+        type: 'ok',
+        text:
+          typeof data.message === 'string'
+            ? data.message
+            : `Updated .env for ${envModal.app.name}.`,
+      });
+      setEnvModal(null);
+      await loadApps(true);
+    } catch {
+      setEnvModal(prev =>
+        prev ? { ...prev, saving: false, error: 'Network error saving .env.' } : null
+      );
     }
   };
 
@@ -1199,6 +1329,55 @@ export default function AdminAppsManager() {
                 </div>
               </div>
 
+              {/* Optional .env Variables for New App */}
+              <div className="rounded-xl border border-white/10 bg-zinc-950/70 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
+                    <KeyRound className="h-3.5 w-3.5 text-amber-300" />
+                    <span>Environment Variables (.env, optional — stored 0600 on host)</span>
+                  </label>
+                  <div className="flex items-center gap-2">
+                    {(() => {
+                      const info = summarizeEnvText(newEnvText);
+                      if (info.error) {
+                        return <span className="text-[10px] text-rose-400">{info.error}</span>;
+                      }
+                      if (info.count > 0) {
+                        return (
+                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono-code text-[10px] text-emerald-300">
+                            {info.count} var{info.count === 1 ? '' : 's'} ready
+                          </span>
+                        );
+                      }
+                      return null;
+                    })()}
+                    <label className="rounded-lg border border-white/10 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:border-amber-400/50 cursor-pointer">
+                      Load .env file
+                      <input
+                        type="file"
+                        accept=".env,.txt,text/plain"
+                        className="hidden"
+                        onChange={async e => {
+                          const f = e.target.files?.[0];
+                          if (!f) return;
+                          const txt = await f.text();
+                          setNewEnvText(txt);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  </div>
+                </div>
+                <textarea
+                  value={newEnvText}
+                  onChange={e => setNewEnvText(e.target.value)}
+                  rows={4}
+                  spellCheck={false}
+                  placeholder={'WEB_PIN=26062026\nGOOGLE_CLIENT_ID=...\nGOOGLE_CLIENT_SECRET=...\nPUBLIC_BASE_URL=https://app.example.com'}
+                  className="w-full rounded-xl border border-white/10 bg-zinc-950 px-3 py-2 font-mono-code text-[11px] text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-amber-400/60"
+                />
+              </div>
+
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-zinc-950/70 p-3">
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <UploadCloud className="h-4 w-4 text-amber-300" />
@@ -1302,6 +1481,12 @@ export default function AdminAppsManager() {
                             {app.buildPlan.framework} · {app.buildPlan.baseImage}
                           </span>
                         ) : null}
+                        {(app.envCount ?? 0) > 0 ? (
+                          <span className="font-mono-code inline-flex items-center gap-1 rounded bg-amber-400/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+                            <KeyRound className="h-2.5 w-2.5" />
+                            {app.envCount} env
+                          </span>
+                        ) : null}
                       </div>
                       <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono-code text-zinc-500">
                         <span>{app.containerName}</span>
@@ -1386,6 +1571,15 @@ export default function AdminAppsManager() {
                       <button
                         type="button"
                         disabled={busyKey !== null}
+                        onClick={() => void openEnvModal(app)}
+                        className="inline-flex items-center gap-1 rounded-xl border border-amber-400/30 bg-amber-400/10 px-2.5 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-400/20 cursor-pointer"
+                      >
+                        <KeyRound className="h-3 w-3" />
+                        <span>Env</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyKey !== null}
                         onClick={() =>
                           void runAction(
                             `logs-${app.id}`,
@@ -1431,7 +1625,9 @@ export default function AdminAppsManager() {
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.06] bg-zinc-950/60 p-2.5">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <UploadCloud className="h-3.5 w-3.5 text-amber-300" />
-                      <span className="text-[11px] font-medium text-zinc-300">Update ZIP:</span>
+                      <span className="text-[11px] font-medium text-zinc-300">
+                        Update ZIP <span className="text-zinc-500 font-normal">(.env &amp; /data preserved)</span>:
+                      </span>
                       <input
                         type="file"
                         accept=".zip"
@@ -2182,6 +2378,145 @@ export default function AdminAppsManager() {
             >
               {outputModal.text}
             </pre>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Live Environment Variables Modal */}
+      {envModal ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-2xl overflow-hidden rounded-2xl border border-white/15 bg-[#0c0d10] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-white/10 bg-[#14161b] px-4 py-3">
+              <div className="flex items-center gap-2">
+                <KeyRound className="h-4 w-4 text-[#fbbf24]" />
+                <h4 className="text-xs font-bold text-[#f5f5f7]">
+                  Environment Variables — {envModal.app.name}
+                </h4>
+                <span className="font-mono-code text-[10px] text-[#9ca3af]">
+                  ({envModal.app.containerName})
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={envModal.saving}
+                onClick={() => setEnvModal(null)}
+                className="rounded-lg p-1 text-[#9ca3af] hover:bg-white/10 hover:text-[#ffffff] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 p-4">
+              {envModal.loading ? (
+                <div className="py-10 text-center text-xs text-zinc-400">
+                  Loading .env from Ubuntu host...
+                </div>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="text-zinc-400">
+                      Stored as <code className="text-zinc-200">0600</code> file on Ubuntu and injected via{' '}
+                      <code className="text-zinc-200">--env-file</code>. Saving recreates the container.
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEnvModal(prev => (prev ? { ...prev, masked: !prev.masked } : null))
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-200 hover:border-amber-400/50 cursor-pointer"
+                      >
+                        {envModal.masked ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
+                        <span>{envModal.masked ? 'Reveal' : 'Mask'}</span>
+                      </button>
+                      <label className="rounded-lg border border-white/10 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:border-amber-400/50 cursor-pointer">
+                        Load .env file
+                        <input
+                          type="file"
+                          accept=".env,.txt,text/plain"
+                          className="hidden"
+                          onChange={async e => {
+                            const f = e.target.files?.[0];
+                            if (!f) return;
+                            const txt = await f.text();
+                            setEnvModal(prev => (prev ? { ...prev, text: txt, error: '' } : null));
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  {envModal.masked ? (
+                    <div className="max-h-72 overflow-auto rounded-xl border border-white/10 bg-zinc-950 p-3 font-mono-code text-[11px] text-zinc-300 space-y-1">
+                      {!envModal.text.trim() ? (
+                        <div className="text-zinc-500">
+                          No environment variables set. Click <strong>Reveal</strong> or <strong>Load .env file</strong> to edit.
+                        </div>
+                      ) : (
+                        envModal.text.split(/\r?\n/).map((ln, idx) => {
+                          const t = ln.trim();
+                          if (!t || t.startsWith('#')) return null;
+                          const eq = t.indexOf('=');
+                          if (eq <= 0) return <div key={idx} className="text-rose-400">{t}</div>;
+                          const k = t.slice(0, eq);
+                          return (
+                            <div key={idx} className="flex items-center gap-2">
+                              <span className="text-amber-300">{k}</span>
+                              <span className="text-zinc-600">=</span>
+                              <span className="text-zinc-500">••••••••</span>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  ) : (
+                    <textarea
+                      value={envModal.text}
+                      onChange={e =>
+                        setEnvModal(prev => (prev ? { ...prev, text: e.target.value, error: '' } : null))
+                      }
+                      rows={12}
+                      spellCheck={false}
+                      placeholder={'KEY=VALUE\nANOTHER_KEY=value'}
+                      className="w-full rounded-xl border border-white/10 bg-zinc-950 p-3 font-mono-code text-[11px] leading-relaxed text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-amber-400/60"
+                    />
+                  )}
+
+                  {envModal.error ? (
+                    <p className="text-xs text-rose-400">{envModal.error}</p>
+                  ) : null}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <span className="font-mono-code text-[11px] text-zinc-400">
+                      {(() => {
+                        const s = summarizeEnvText(envModal.text);
+                        return s.error ? s.error : `${s.count} variable${s.count === 1 ? '' : 's'}`;
+                      })()}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={envModal.saving}
+                        onClick={() => setEnvModal(null)}
+                        className="rounded-xl border border-white/10 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:text-white cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={envModal.saving || Boolean(summarizeEnvText(envModal.text).error)}
+                        onClick={() => void handleSaveEnvModal()}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-45 cursor-pointer"
+                      >
+                        <Save className="h-3.5 w-3.5" />
+                        <span>{envModal.saving ? 'Applying & Restarting...' : 'Save & Restart Container'}</span>
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         </div>
       ) : null}

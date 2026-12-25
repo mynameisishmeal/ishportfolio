@@ -8,6 +8,7 @@ import {
   getHostingConfig,
   listAdminDeployedApps,
   listHostPoolDomains,
+  updateAdminDeployedAppEnvMeta,
   upsertAdminDeployedApp,
 } from '@/lib/store';
 import { callHostAgent, isValidHostname } from '@/lib/host-agent';
@@ -108,6 +109,8 @@ export async function GET(request: Request) {
             internalPort: typeof result.internalPort === 'number' ? result.internalPort : null,
             egressMode: vpnProfile ? 'vpn' : 'direct',
             vpnProfile: vpnProfile || undefined,
+            envCount: typeof result.envCount === 'number' ? result.envCount : undefined,
+            envKeys: Array.isArray(result.envKeys) ? (result.envKeys as string[]) : undefined,
             buildPlan,
           }).catch(() => null);
         }
@@ -192,6 +195,8 @@ export async function GET(request: Request) {
           status: string;
           image: string;
           ports: string;
+          envCount?: number;
+          envKeys?: string[];
         }>)
       : [];
     const availableTenantVpns = Array.isArray(res.data.availableTenantVpns)
@@ -204,6 +209,8 @@ export async function GET(request: Request) {
         ...app,
         liveState: live?.state || 'stopped',
         liveStatus: live?.status || 'Not running',
+        envCount: typeof live?.envCount === 'number' ? live.envCount : (app.envCount ?? 0),
+        envKeys: Array.isArray(live?.envKeys) ? live.envKeys : (app.envKeys ?? []),
       };
     });
 
@@ -362,6 +369,7 @@ export async function POST(request: Request) {
         const existingSlug = String(form.get('slug') || '').trim().toLowerCase();
         const hostname = String(form.get('hostname') || '').trim().toLowerCase();
         const vpnProfile = String(form.get('vpnProfile') || '').trim().toLowerCase();
+        const rawEnvText = form.has('envText') ? String(form.get('envText') ?? '') : undefined;
 
         if (hostname && !isValidHostname(hostname)) {
           return NextResponse.json(
@@ -387,6 +395,8 @@ export async function POST(request: Request) {
           containerName?: string;
           internalPort?: number | null;
           url?: string;
+          envCount?: number;
+          envKeys?: string[];
           buildPlan?: HostBuildPlan;
           buildLog?: string;
           error?: string;
@@ -401,6 +411,7 @@ export async function POST(request: Request) {
             zipBase64: buf.toString('base64'),
             hostname,
             vpnProfile,
+            ...(rawEnvText !== undefined ? { envText: rawEnvText } : {}),
             adminOwned: true,
           },
           300_000
@@ -439,6 +450,8 @@ export async function POST(request: Request) {
           internalPort: deployRes.data.internalPort,
           egressMode: vpnProfile ? 'vpn' : 'direct',
           vpnProfile: vpnProfile || undefined,
+          envCount: typeof deployRes.data.envCount === 'number' ? deployRes.data.envCount : undefined,
+          envKeys: Array.isArray(deployRes.data.envKeys) ? deployRes.data.envKeys : undefined,
           buildPlan: deployRes.data.buildPlan || sec.inspection.buildPlan,
         });
 
@@ -573,6 +586,7 @@ export async function POST(request: Request) {
         typeof body?.hostname === 'string' ? body.hostname.trim().toLowerCase() : '';
       const vpnProfile =
         typeof body?.vpnProfile === 'string' ? body.vpnProfile.trim().toLowerCase() : '';
+      const envText = typeof body?.envText === 'string' ? body.envText : undefined;
 
       if (!UPLOAD_ID_RE.test(uploadId)) {
         return NextResponse.json({ success: false, error: 'Invalid uploadId.' }, { status: 400 });
@@ -612,6 +626,7 @@ export async function POST(request: Request) {
           uploadId,
           hostname,
           vpnProfile,
+          ...(envText !== undefined ? { envText } : {}),
           adminOwned: true,
           async: true,
           meta: { existingId, name: rawName, slug, hostname, vpnProfile, fileName },
@@ -714,7 +729,7 @@ export async function POST(request: Request) {
         ? await lookupGeoIp(res.data.exitIp)
         : null;
 
-    if (action !== 'logs') {
+    if (action !== 'logs' && action !== 'get_env') {
       await appendHostAuditEvent({
         actor: 'admin',
         action: `admin_app.${action}`,
@@ -741,6 +756,17 @@ export async function POST(request: Request) {
         },
         { status: res.status >= 400 ? res.status : 502 }
       );
+    }
+
+    if (
+      appId === 'custom' &&
+      action === 'set_env' &&
+      typeof body?.deployedAppId === 'string' &&
+      body.deployedAppId.trim()
+    ) {
+      const cnt = typeof res.data.envCount === 'number' ? res.data.envCount : 0;
+      const keys = Array.isArray(res.data.envKeys) ? (res.data.envKeys as string[]) : [];
+      await updateAdminDeployedAppEnvMeta(body.deployedAppId.trim(), cnt, keys).catch(() => {});
     }
 
     if (appId === 'custom' && action === 'delete' && typeof body?.deployedAppId === 'string' && body.deployedAppId.trim()) {

@@ -36,6 +36,19 @@ const TENANT_BASE_DIR = '/home/ab/hosted-tenants';
 const ROUTES_FILE = path.join(TENANT_BASE_DIR, 'routes.json');
 const CHUNK_UPLOAD_DIR = path.join(TENANT_BASE_DIR, '.uploads'); // Stored on 70 GB SSD, not /tmp RAM tmpfs
 const TENANT_DATA_DIR = path.join(TENANT_BASE_DIR, '.data'); // Persistent /data mounts preserved across redeploys
+const TENANT_ENV_DIR = path.join(TENANT_BASE_DIR, '.env'); // Per-tenant 0600 .env & run-spec files
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const BLOCKED_ENV_KEYS = new Set([
+  'PATH',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'LD_AUDIT',
+  'BASH_ENV',
+  'ENV',
+  'DOCKER_HOST',
+]);
+const MAX_ENV_VARS = 200;
+const MAX_ENV_BYTES = 64 * 1024;
 const UPLOAD_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
 const JOB_ID_RE = /^job-[a-z0-9-]{8,48}$/;
 const MAX_CLOCK_SKEW_SECONDS = 60;
@@ -1836,6 +1849,285 @@ function generateTenantDockerfile(plan) {
   return '';
 }
 
+function getTenantEnvPaths(slug) {
+  if (!SLUG_RE.test(slug)) return null;
+  const root = path.resolve(TENANT_ENV_DIR);
+  const envPath = path.resolve(root, `${slug}.env`);
+  const runSpecPath = path.resolve(root, `${slug}.run.json`);
+  if (!envPath.startsWith(root + path.sep) || !runSpecPath.startsWith(root + path.sep)) {
+    return null;
+  }
+  return { root, envPath, runSpecPath };
+}
+
+function unquoteEnvValue(rawVal) {
+  const s = String(rawVal ?? '').trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    return s
+      .slice(1, -1)
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, '\\');
+  }
+  if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+function parseAndValidateEnvInput(rawInput) {
+  const entries = [];
+  const seen = new Map();
+
+  const addEntry = (rawKey, rawVal, lineHint = '') => {
+    const key = String(rawKey || '').trim();
+    if (!ENV_KEY_RE.test(key)) {
+      return `Invalid env variable name "${key || '(empty)'}"${lineHint}. Use letters, numbers, and underscores only.`;
+    }
+    if (BLOCKED_ENV_KEYS.has(key.toUpperCase())) {
+      return `Env variable "${key}" is restricted for container security.`;
+    }
+    const val = String(rawVal ?? '');
+    if (val.includes('\0') || val.includes('\n') || val.includes('\r')) {
+      return `Env variable "${key}" contains invalid newline or NUL characters.`;
+    }
+    if (seen.has(key)) {
+      entries[seen.get(key)].value = val;
+    } else {
+      seen.set(key, entries.length);
+      entries.push({ key, value: val });
+    }
+    return '';
+  };
+
+  if (typeof rawInput === 'string') {
+    if (Buffer.byteLength(rawInput, 'utf8') > MAX_ENV_BYTES) {
+      return { ok: false, error: 'Environment variables exceed 64 KB limit.' };
+    }
+    const lines = rawInput.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const body = trimmed.startsWith('export ') ? trimmed.slice(7).trim() : trimmed;
+      const eq = body.indexOf('=');
+      if (eq <= 0) {
+        return { ok: false, error: `Invalid .env syntax on line ${i + 1}: expected KEY=VALUE.` };
+      }
+      const key = body.slice(0, eq).trim();
+      const val = unquoteEnvValue(body.slice(eq + 1));
+      const err = addEntry(key, val, ` on line ${i + 1}`);
+      if (err) return { ok: false, error: err };
+    }
+  } else if (Array.isArray(rawInput)) {
+    for (const item of rawInput) {
+      if (!item || typeof item !== 'object') continue;
+      const err = addEntry(item.key, item.value);
+      if (err) return { ok: false, error: err };
+    }
+  } else if (rawInput && typeof rawInput === 'object') {
+    for (const [k, v] of Object.entries(rawInput)) {
+      const err = addEntry(k, v);
+      if (err) return { ok: false, error: err };
+    }
+  } else if (rawInput !== undefined && rawInput !== null) {
+    return { ok: false, error: 'Unsupported envVars format.' };
+  }
+
+  if (entries.length > MAX_ENV_VARS) {
+    return { ok: false, error: `Too many environment variables (${entries.length} > ${MAX_ENV_VARS}).` };
+  }
+
+  const envFileContent = entries.map(e => `${e.key}=${e.value}`).join('\n') + (entries.length ? '\n' : '');
+  if (Buffer.byteLength(envFileContent, 'utf8') > MAX_ENV_BYTES) {
+    return { ok: false, error: 'Environment variables exceed 64 KB limit.' };
+  }
+
+  return {
+    ok: true,
+    entries,
+    keys: entries.map(e => e.key),
+    envFileContent,
+  };
+}
+
+function readTenantEnv(slug) {
+  const paths = getTenantEnvPaths(slug);
+  if (!paths || !fs.existsSync(paths.envPath)) {
+    return { entries: [], keys: [], envText: '', envPath: paths?.envPath || '' };
+  }
+  try {
+    const raw = fs.readFileSync(paths.envPath, 'utf8');
+    const parsed = parseAndValidateEnvInput(raw);
+    if (!parsed.ok) {
+      return { entries: [], keys: [], envText: '', envPath: paths.envPath };
+    }
+    return {
+      entries: parsed.entries,
+      keys: parsed.keys,
+      envText: parsed.entries.map(e => `${e.key}=${e.value}`).join('\n'),
+      envPath: paths.envPath,
+    };
+  } catch {
+    return { entries: [], keys: [], envText: '', envPath: paths.envPath };
+  }
+}
+
+function writeTenantEnv(slug, entries) {
+  const paths = getTenantEnvPaths(slug);
+  if (!paths) return null;
+  fs.mkdirSync(paths.root, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(paths.root, 0o700);
+  } catch {}
+  if (!entries || entries.length === 0) {
+    try {
+      fs.unlinkSync(paths.envPath);
+    } catch {}
+    return '';
+  }
+  const content = entries.map(e => `${e.key}=${e.value}`).join('\n') + '\n';
+  fs.writeFileSync(paths.envPath, content, { mode: 0o600 });
+  try {
+    fs.chmodSync(paths.envPath, 0o600);
+  } catch {}
+  return paths.envPath;
+}
+
+function writeTenantRunSpec(slug, spec) {
+  const paths = getTenantEnvPaths(slug);
+  if (!paths) return;
+  fs.mkdirSync(paths.root, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(paths.root, 0o700);
+  } catch {}
+  fs.writeFileSync(paths.runSpecPath, JSON.stringify(spec, null, 2) + '\n', { mode: 0o600 });
+  try {
+    fs.chmodSync(paths.runSpecPath, 0o600);
+  } catch {}
+}
+
+function readTenantRunSpec(slug) {
+  const paths = getTenantEnvPaths(slug);
+  if (!paths || !fs.existsSync(paths.runSpecPath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(paths.runSpecPath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function buildTenantDockerRunArgs(spec, envPath, envKeys = []) {
+  const dockerArgs = [
+    'run', '-d',
+    '--name', spec.containerName,
+    '--restart', 'unless-stopped',
+    '--cap-drop=ALL',
+    '--security-opt=no-new-privileges:true',
+    `--memory=${spec.memLimit || '256m'}`,
+    `--cpus=${spec.cpuLimit || '0.5'}`,
+    `--pids-limit=${spec.pidsLimit || '128'}`,
+  ];
+
+  if (spec.allowBrowserProfile) {
+    dockerArgs.push('--shm-size=512m');
+  }
+
+  if (envPath && fs.existsSync(envPath)) {
+    dockerArgs.push('--env-file', envPath);
+  }
+
+  if (spec.persistentDataDir) {
+    fs.mkdirSync(spec.persistentDataDir, { recursive: true });
+    try {
+      fs.chmodSync(spec.persistentDataDir, 0o777);
+    } catch {}
+    dockerArgs.push('-v', `${spec.persistentDataDir}:/data`);
+    if (!envKeys.includes('APP_DATA_DIR')) {
+      dockerArgs.push('-e', 'APP_DATA_DIR=/data');
+    }
+  }
+
+  if (spec.mountTarget && spec.tenantDir) {
+    dockerArgs.push('-v', `${spec.tenantDir}:${spec.mountTarget}`);
+  }
+  if (Array.isArray(spec.extraVolumes) && spec.extraVolumes.length > 0) {
+    dockerArgs.push(...spec.extraVolumes);
+  }
+
+  if (spec.vpnProfile) {
+    dockerArgs.push('--network', `container:expressvpn-${spec.vpnProfile}`);
+  } else if (spec.internalPort && spec.containerPort) {
+    dockerArgs.push('--network', 'host-tenants-net', '-p', `127.0.0.1:${spec.internalPort}:${spec.containerPort}`);
+  }
+
+  dockerArgs.push(spec.image);
+  if (Array.isArray(spec.containerCmd) && spec.containerCmd.length > 0) {
+    dockerArgs.push(...spec.containerCmd);
+  }
+  return dockerArgs;
+}
+
+async function inferRunSpecFromContainer(containerName, slug) {
+  const ins = await runCmd('docker', ['inspect', containerName], 10000);
+  if (!ins.ok || !ins.stdout) return null;
+  try {
+    const arr = JSON.parse(ins.stdout);
+    const info = Array.isArray(arr) ? arr[0] : null;
+    if (!info) return null;
+    const hc = info.HostConfig || {};
+    const cfg = info.Config || {};
+    const image = cfg.Image || `tenant-img-${slug}:latest`;
+    const netMode = String(hc.NetworkMode || '');
+    const vpnProfile = netMode.startsWith('container:expressvpn-')
+      ? netMode.replace(/^container:expressvpn-/, '')
+      : '';
+    let internalPort = null;
+    let containerPort = 80;
+    const pb = hc.PortBindings || {};
+    for (const [cPortKey, bindings] of Object.entries(pb)) {
+      if (Array.isArray(bindings) && bindings[0]?.HostPort) {
+        containerPort = parseInt(cPortKey, 10) || 80;
+        internalPort = parseInt(bindings[0].HostPort, 10) || null;
+        break;
+      }
+    }
+    const extraVolumes = [];
+    let persistentDataDir = '';
+    const binds = Array.isArray(hc.Binds) ? hc.Binds : [];
+    for (const b of binds) {
+      if (b.endsWith(':/data')) {
+        persistentDataDir = b.slice(0, -':/data'.length);
+      } else {
+        extraVolumes.push('-v', b);
+      }
+    }
+    const memBytes = Number(hc.Memory || 0);
+    const memLimit = memBytes > 0 ? `${Math.max(128, Math.round(memBytes / (1024 * 1024)))}m` : '512m';
+    const nanoCpus = Number(hc.NanoCpus || 0);
+    const cpuLimit = nanoCpus > 0 ? String(Number((nanoCpus / 1e9).toFixed(2))) : '0.75';
+    const pidsLimit = Number(hc.PidsLimit || 0) > 0 ? String(hc.PidsLimit) : '128';
+    const allowBrowserProfile = Number(hc.ShmSize || 0) >= 256 * 1024 * 1024;
+    return {
+      slug,
+      containerName,
+      image,
+      containerPort,
+      internalPort,
+      memLimit,
+      cpuLimit,
+      pidsLimit,
+      allowBrowserProfile,
+      persistentDataDir,
+      mountTarget: '',
+      tenantDir: '',
+      extraVolumes,
+      vpnProfile,
+      containerCmd: [],
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function runDeployZipCore(body, onLog = null, onStage = null) {
   const emitLog = msg => {
     if (typeof onLog === 'function' && msg) onLog(msg);
@@ -1866,6 +2158,16 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
   }
   if (hostname && !HOSTNAME_RE.test(hostname)) {
     return { status: 400, payload: { success: false, ok: false, error: 'Invalid hostname format.' } };
+  }
+  const hasExplicitEnv = body?.envText !== undefined || body?.envVars !== undefined;
+  let resolvedEnvEntries = null;
+  if (hasExplicitEnv) {
+    const rawEnv = body?.envText !== undefined ? body.envText : body.envVars;
+    const parsedEnv = parseAndValidateEnvInput(rawEnv);
+    if (!parsedEnv.ok) {
+      return { status: 400, payload: { success: false, ok: false, error: parsedEnv.error } };
+    }
+    resolvedEnvEntries = parsedEnv.entries;
   }
   if (vpnProfile) {
     if (!PROFILE_RE.test(vpnProfile)) {
@@ -2104,51 +2406,68 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
       : '0.5';
   const pidsLimit = allowBrowserProfile ? '512' : '128';
 
-  const dockerArgs = [
-    'run', '-d',
-    '--name', containerName,
-    '--restart', 'unless-stopped',
-    '--cap-drop=ALL',
-    '--security-opt=no-new-privileges:true',
-    `--memory=${memLimit}`,
-    `--cpus=${cpuLimit}`,
-    `--pids-limit=${pidsLimit}`,
-  ];
-
   if (allowBrowserProfile) {
-    dockerArgs.push('--shm-size=512m');
     emitLog(`==> Admin browser workload profile enabled (RAM ${memLimit}, CPU ${cpuLimit}, PIDs ${pidsLimit}, /dev/shm 512m).\n`);
   }
 
+  let persistentDataDir = '';
   if (Boolean(body?.adminOwned) && plan.usesPersistentData) {
     fs.mkdirSync(TENANT_DATA_DIR, { recursive: true, mode: 0o700 });
     try {
       fs.chmodSync(TENANT_DATA_DIR, 0o700);
     } catch {}
-    const persistentDataDir = path.resolve(TENANT_DATA_DIR, slug);
-    if (persistentDataDir.startsWith(path.resolve(TENANT_DATA_DIR) + path.sep)) {
-      fs.mkdirSync(persistentDataDir, { recursive: true });
+    const resolvedDataDir = path.resolve(TENANT_DATA_DIR, slug);
+    if (resolvedDataDir.startsWith(path.resolve(TENANT_DATA_DIR) + path.sep)) {
+      fs.mkdirSync(resolvedDataDir, { recursive: true });
       try {
         // Required when container runs with --cap-drop=ALL (no CAP_DAC_OVERRIDE)
-        fs.chmodSync(persistentDataDir, 0o777);
+        fs.chmodSync(resolvedDataDir, 0o777);
       } catch {}
-      dockerArgs.push('-v', `${persistentDataDir}:/data`, '-e', 'APP_DATA_DIR=/data');
+      persistentDataDir = resolvedDataDir;
       emitLog(`==> Mounted persistent data volume ${persistentDataDir} -> /data (preserved across redeploys).\n`);
     }
   }
 
-  if (mountTarget) {
-    dockerArgs.push('-v', `${tenantDir}:${mountTarget}`);
-  }
-  dockerArgs.push(...extraVolumes);
-
-  if (vpnProfile) {
-    dockerArgs.push('--network', `container:expressvpn-${vpnProfile}`);
+  // Persist or reuse per-app 0600 .env file (never passed as CLI -e flags)
+  let envPath = '';
+  let envKeys = [];
+  if (resolvedEnvEntries !== null) {
+    envPath = writeTenantEnv(slug, resolvedEnvEntries) || '';
+    envKeys = resolvedEnvEntries.map(e => e.key);
+    if (envKeys.length > 0) {
+      emitLog(`==> Saved ${envKeys.length} environment variable(s) to 0600 env-file (keys: ${envKeys.join(', ')}).\n`);
+    } else {
+      emitLog(`==> Cleared custom environment variables for ${slug}.\n`);
+    }
   } else {
-    dockerArgs.push('--network', 'host-tenants-net', '-p', `127.0.0.1:${internalPort}:${containerPort}`);
+    const existingEnv = readTenantEnv(slug);
+    if (existingEnv.keys.length > 0) {
+      envPath = existingEnv.envPath;
+      envKeys = existingEnv.keys;
+      emitLog(`==> Preserved ${envKeys.length} existing environment variable(s) from saved .env.\n`);
+    }
   }
 
-  dockerArgs.push(image, ...containerCmd);
+  const runSpec = {
+    slug,
+    containerName,
+    image,
+    containerPort,
+    internalPort: vpnProfile ? null : internalPort,
+    memLimit,
+    cpuLimit,
+    pidsLimit,
+    allowBrowserProfile,
+    persistentDataDir,
+    mountTarget,
+    tenantDir: mountTarget ? tenantDir : '',
+    extraVolumes,
+    vpnProfile,
+    hostname,
+    containerCmd,
+  };
+
+  const dockerArgs = buildTenantDockerRunArgs(runSpec, envPath, envKeys);
   const runRes = await runCmd('docker', dockerArgs, 90000);
   if (!runRes.ok) {
     return {
@@ -2162,6 +2481,8 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
       },
     };
   }
+
+  writeTenantRunSpec(slug, runSpec);
 
   if (hostname && !vpnProfile) {
     saveTenantRoute(hostname, '127.0.0.1', internalPort, slug);
@@ -2179,6 +2500,8 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
       containerName,
       internalPort: vpnProfile ? null : internalPort,
       vpnAttached: Boolean(vpnProfile),
+      envCount: envKeys.length,
+      envKeys,
       buildPlan: publicBuildPlan,
       ...(buildLog ? { buildLog } : {}),
       url: finalUrl,
@@ -2812,7 +3135,17 @@ async function handleAdminAppsInventory(res) {
         image: diagContainer?.image || 'ubuntu:24.04',
       },
     },
-    customContainers: containers.filter(c => c.name.startsWith('tenant-')),
+    customContainers: containers
+      .filter(c => c.name.startsWith('tenant-'))
+      .map(c => {
+        const slug = c.name.replace(/^tenant-/, '');
+        const envInfo = readTenantEnv(slug);
+        return {
+          ...c,
+          envCount: envInfo.keys.length,
+          envKeys: envInfo.keys,
+        };
+      }),
     availableTenantVpns: containers
       .filter(
         c =>
@@ -3131,6 +3464,75 @@ async function handleAdminAppsAction(res, body) {
         error: r.ok ? undefined : r.stderr,
       });
     }
+    if (action === 'get_env') {
+      const slug = targetContainer.replace(/^tenant-/, '');
+      if (!SLUG_RE.test(slug)) {
+        return sendJson(res, 400, { success: false, error: 'Invalid app slug.' });
+      }
+      const envInfo = readTenantEnv(slug);
+      return sendJson(res, 200, {
+        success: true,
+        envText: envInfo.envText,
+        entries: envInfo.entries,
+        envKeys: envInfo.keys,
+        envCount: envInfo.keys.length,
+      });
+    }
+    if (action === 'set_env') {
+      const slug = targetContainer.replace(/^tenant-/, '');
+      if (!SLUG_RE.test(slug)) {
+        return sendJson(res, 400, { success: false, error: 'Invalid app slug.' });
+      }
+      const rawEnv = body?.envText !== undefined ? body.envText : body?.envVars ?? '';
+      const parsed = parseAndValidateEnvInput(rawEnv);
+      if (!parsed.ok) {
+        return sendJson(res, 400, { success: false, error: parsed.error });
+      }
+      let spec = readTenantRunSpec(slug);
+      if (!spec) {
+        spec = await inferRunSpecFromContainer(targetContainer, slug);
+      }
+      const envPath = writeTenantEnv(slug, parsed.entries) || '';
+      if (!spec) {
+        return sendJson(res, 200, {
+          success: true,
+          restarted: false,
+          envCount: parsed.keys.length,
+          envKeys: parsed.keys,
+          message: `Saved ${parsed.keys.length} env var(s). Redeploy ZIP to apply to a missing container.`,
+        });
+      }
+      if (spec.vpnProfile) {
+        const vpnStatus = await runCmd(
+          'docker',
+          ['exec', `expressvpn-${spec.vpnProfile}`, '/opt/expressvpn/bin/expressvpnctl', 'status'],
+          10000
+        );
+        if (!vpnStatus.ok || !/connected to/i.test(vpnStatus.stdout)) {
+          return sendJson(res, 409, {
+            success: false,
+            error: `Saved .env, but refused to restart container: expressvpn-${spec.vpnProfile} is not connected.`,
+          });
+        }
+      }
+      await runCmd('docker', ['rm', '-f', targetContainer], 20000);
+      const dockerArgs = buildTenantDockerRunArgs(spec, envPath, parsed.keys);
+      const runRes = await runCmd('docker', dockerArgs, 90000);
+      if (!runRes.ok) {
+        return sendJson(res, 500, {
+          success: false,
+          error: runRes.stderr || 'Saved .env but failed to recreate container.',
+        });
+      }
+      writeTenantRunSpec(slug, spec);
+      return sendJson(res, 200, {
+        success: true,
+        restarted: true,
+        envCount: parsed.keys.length,
+        envKeys: parsed.keys,
+        message: `Applied ${parsed.keys.length} env var(s) and restarted ${targetContainer}.`,
+      });
+    }
     if (action === 'delete') {
       const slug = targetContainer.replace(/^tenant-/, '');
       if (!SLUG_RE.test(slug)) {
@@ -3138,6 +3540,11 @@ async function handleAdminAppsAction(res, body) {
       }
       await runCmd('docker', ['rm', '-f', targetContainer], 20000);
       await runCmd('docker', ['rmi', '-f', `tenant-img-${slug}:latest`], 20000);
+      const envPaths = getTenantEnvPaths(slug);
+      if (envPaths) {
+        try { fs.unlinkSync(envPaths.envPath); } catch {}
+        try { fs.unlinkSync(envPaths.runSpecPath); } catch {}
+      }
       const tenantDir = path.resolve(TENANT_BASE_DIR, slug);
       if (tenantDir.startsWith(path.resolve(TENANT_BASE_DIR) + path.sep)) {
         try {
@@ -3334,7 +3741,9 @@ const server = http.createServer(async (req, res) => {
         ? MAX_DEPLOY_BODY_BYTES
         : parsedUrl.pathname === '/api/uploads/chunk'
           ? MAX_CHUNK_BODY_BYTES
-          : MAX_BODY_BYTES;
+          : parsedUrl.pathname === '/api/admin-apps/action'
+            ? 128 * 1024
+            : MAX_BODY_BYTES;
     const rawBody = req.method === 'POST' || req.method === 'PUT' ? await readRequestBody(req, bodyLimit) : '';
 
     const authErr = verifyRequestAuth(req, pathWithQuery, rawBody);
