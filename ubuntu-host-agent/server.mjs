@@ -1442,14 +1442,23 @@ function detectTenantBuildPlan(tenantDir) {
     const dfText = safeReadText(path.join(tenantDir, 'Dockerfile'));
     const exposeMatch = dfText.match(/^\s*EXPOSE\s+(\d{2,5})/im);
     const exposedPort = exposeMatch ? Number(exposeMatch[1]) : exists('package.json') ? 3000 : 8080;
+    const isVpnContainerWorkload =
+      /ish\.profile\s*=\s*["']?vpn(?:-browser)?["']?|ish\.vpn\s*=\s*["']?isolated["']?|^\s*FROM\s+expressvpn-/im.test(
+        dfText
+      );
     const isBrowserWorkload =
+      isVpnContainerWorkload ||
       /ish\.profile\s*=\s*["']?browser["']?|chromium|brave-browser|google-chrome|playwright|puppeteer|xvfb/i.test(
         dfText
       );
     const usesPersistentData =
       /^\s*VOLUME\s+.*\/data\b/im.test(dfText) || /APP_DATA_DIR\s*=\s*["']?\/data\b/i.test(dfText);
     return {
-      framework: isBrowserWorkload ? 'Custom Docker App (Browser)' : 'Custom Docker App',
+      framework: isVpnContainerWorkload
+        ? 'Custom Docker App (Isolated VPN + Browser)'
+        : isBrowserWorkload
+          ? 'Custom Docker App (Browser)'
+          : 'Custom Docker App',
       runtime: 'docker',
       runtimeVersion: 'custom',
       versionSource: 'Dockerfile',
@@ -1462,6 +1471,7 @@ function detectTenantBuildPlan(tenantDir) {
       needsDockerBuild: true,
       useExistingDockerfile: true,
       isBrowserWorkload,
+      isVpnContainerWorkload,
       usesPersistentData,
     };
   }
@@ -2015,20 +2025,43 @@ function readTenantRunSpec(slug) {
   }
 }
 
-function buildTenantDockerRunArgs(spec, envPath, envKeys = []) {
+const PROTECTED_VPN_VOLUMES = new Set(['expressvpn-config', 'expressvpn-data']);
+
+function sanitizeIsolatedVpnVolume(name, fallback) {
+  const clean = String(name || '').trim();
+  if (!clean || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,80}$/.test(clean) || PROTECTED_VPN_VOLUMES.has(clean)) {
+    return fallback;
+  }
+  return clean;
+}
+
+function buildTenantDockerRunArgs(spec, envPath, nonEmptyEnvKeys = []) {
+  const useIsolatedVpn = Boolean(spec.allowVpnContainer) && !spec.vpnProfile;
   const dockerArgs = [
     'run', '-d',
     '--name', spec.containerName,
     '--restart', 'unless-stopped',
-    '--cap-drop=ALL',
-    '--security-opt=no-new-privileges:true',
     `--memory=${spec.memLimit || '256m'}`,
     `--cpus=${spec.cpuLimit || '0.5'}`,
     `--pids-limit=${spec.pidsLimit || '128'}`,
   ];
 
-  if (spec.allowBrowserProfile) {
-    dockerArgs.push('--shm-size=512m');
+  if (useIsolatedVpn) {
+    // Admin-only isolated VPN container: dedicated netns + TUN device (never --privileged, never host network)
+    dockerArgs.push(
+      '--cap-add=NET_ADMIN',
+      '--cap-add=SYS_PTRACE',
+      '--device=/dev/net/tun:/dev/net/tun',
+      '--shm-size=512m'
+    );
+  } else {
+    dockerArgs.push(
+      '--cap-drop=ALL',
+      '--security-opt=no-new-privileges:true'
+    );
+    if (spec.allowBrowserProfile) {
+      dockerArgs.push('--shm-size=512m');
+    }
   }
 
   if (envPath && fs.existsSync(envPath)) {
@@ -2041,9 +2074,15 @@ function buildTenantDockerRunArgs(spec, envPath, envKeys = []) {
       fs.chmodSync(spec.persistentDataDir, 0o777);
     } catch {}
     dockerArgs.push('-v', `${spec.persistentDataDir}:/data`);
-    if (!envKeys.includes('APP_DATA_DIR')) {
+    if (!nonEmptyEnvKeys.includes('APP_DATA_DIR')) {
       dockerArgs.push('-e', 'APP_DATA_DIR=/data');
     }
+  }
+
+  if (useIsolatedVpn) {
+    const cfgVol = sanitizeIsolatedVpnVolume(spec.vpnConfigVolume, `evpn-${spec.slug}-config`);
+    const dataVol = sanitizeIsolatedVpnVolume(spec.vpnDataVolume, `evpn-${spec.slug}-data`);
+    dockerArgs.push('-v', `${cfgVol}:/opt/expressvpn/etc`, '-v', `${dataVol}:/opt/expressvpn/var`);
   }
 
   if (spec.mountTarget && spec.tenantDir) {
@@ -2092,20 +2131,31 @@ async function inferRunSpecFromContainer(containerName, slug) {
     }
     const extraVolumes = [];
     let persistentDataDir = '';
+    let vpnConfigVolume = '';
+    let vpnDataVolume = '';
     const binds = Array.isArray(hc.Binds) ? hc.Binds : [];
     for (const b of binds) {
       if (b.endsWith(':/data')) {
         persistentDataDir = b.slice(0, -':/data'.length);
+      } else if (b.endsWith(':/opt/expressvpn/etc')) {
+        vpnConfigVolume = b.slice(0, -':/opt/expressvpn/etc'.length);
+      } else if (b.endsWith(':/opt/expressvpn/var')) {
+        vpnDataVolume = b.slice(0, -':/opt/expressvpn/var'.length);
       } else {
         extraVolumes.push('-v', b);
       }
     }
+    const capAdd = Array.isArray(hc.CapAdd) ? hc.CapAdd.map(c => String(c).toUpperCase()) : [];
+    const devices = Array.isArray(hc.Devices) ? hc.Devices : [];
+    const hasNetAdmin = capAdd.includes('NET_ADMIN') || capAdd.includes('CAP_NET_ADMIN');
+    const hasTun = devices.some(d => d?.PathInContainer === '/dev/net/tun' || d?.PathOnHost === '/dev/net/tun');
+    const allowVpnContainer = !vpnProfile && hasNetAdmin && hasTun;
     const memBytes = Number(hc.Memory || 0);
     const memLimit = memBytes > 0 ? `${Math.max(128, Math.round(memBytes / (1024 * 1024)))}m` : '512m';
     const nanoCpus = Number(hc.NanoCpus || 0);
     const cpuLimit = nanoCpus > 0 ? String(Number((nanoCpus / 1e9).toFixed(2))) : '0.75';
     const pidsLimit = Number(hc.PidsLimit || 0) > 0 ? String(hc.PidsLimit) : '128';
-    const allowBrowserProfile = Number(hc.ShmSize || 0) >= 256 * 1024 * 1024;
+    const allowBrowserProfile = allowVpnContainer || Number(hc.ShmSize || 0) >= 256 * 1024 * 1024;
     return {
       slug,
       containerName,
@@ -2116,6 +2166,9 @@ async function inferRunSpecFromContainer(containerName, slug) {
       cpuLimit,
       pidsLimit,
       allowBrowserProfile,
+      allowVpnContainer,
+      vpnConfigVolume: allowVpnContainer ? sanitizeIsolatedVpnVolume(vpnConfigVolume, `evpn-${slug}-config`) : '',
+      vpnDataVolume: allowVpnContainer ? sanitizeIsolatedVpnVolume(vpnDataVolume, `evpn-${slug}-data`) : '',
       persistentDataDir,
       mountTarget: '',
       tenantDir: '',
@@ -2305,6 +2358,7 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
   }
 
   const containerName = `tenant-${slug}`;
+  const prevSpec = readTenantRunSpec(slug) || (await inferRunSpecFromContainer(containerName, slug));
   await runCmd('docker', ['rm', '-f', containerName], 15000);
 
   const { phpIniPath, phpApacheConf, staticHttpdConf } = ensureTenantConfigFiles();
@@ -2337,10 +2391,11 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
     buildArgs.push(tenantDir);
 
     emitLog(`==> Running docker build (${customImg})...\n`);
+    const buildTimeoutMs = plan.isVpnContainerWorkload || plan.isBrowserWorkload ? 600000 : 360000;
     const buildRes = await runCmdStreaming(
       'docker',
       buildArgs,
-      { timeoutMs: 360000, env: { DOCKER_BUILDKIT: '1' } },
+      { timeoutMs: buildTimeoutMs, env: { DOCKER_BUILDKIT: '1' } },
       emitLog
     );
     buildLog = [buildRes.stdout, buildRes.stderr].filter(Boolean).join('\n').slice(-16000);
@@ -2392,13 +2447,20 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
 
   setStage('starting');
   emitLog(`==> Starting container ${containerName}...\n`);
-  // Only HMAC-verified Admin deploys (body.adminOwned === true) can unlock elevated browser limits
-  const allowBrowserProfile = Boolean(body?.adminOwned) && Boolean(plan.isBrowserWorkload);
-  const memLimit = allowBrowserProfile
-    ? '1536m'
-    : plan.needsDockerBuild && !plan.isStaticSpa
-      ? '512m'
-      : '256m';
+  // Only HMAC-verified Admin deploys (body.adminOwned === true) can unlock elevated browser or isolated VPN container caps
+  const allowVpnContainer =
+    Boolean(body?.adminOwned) &&
+    !vpnProfile &&
+    (Boolean(body?.vpnContainer) || Boolean(plan.isVpnContainerWorkload) || Boolean(prevSpec?.allowVpnContainer));
+  const allowBrowserProfile =
+    Boolean(body?.adminOwned) && (Boolean(plan.isBrowserWorkload) || allowVpnContainer);
+  const memLimit = allowVpnContainer
+    ? '2g'
+    : allowBrowserProfile
+      ? '1536m'
+      : plan.needsDockerBuild && !plan.isStaticSpa
+        ? '512m'
+        : '256m';
   const cpuLimit = allowBrowserProfile
     ? '1.5'
     : plan.needsDockerBuild && !plan.isStaticSpa
@@ -2406,7 +2468,20 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
       : '0.5';
   const pidsLimit = allowBrowserProfile ? '512' : '128';
 
-  if (allowBrowserProfile) {
+  const vpnConfigVolume = allowVpnContainer
+    ? sanitizeIsolatedVpnVolume(prevSpec?.vpnConfigVolume, `evpn-${slug}-config`)
+    : '';
+  const vpnDataVolume = allowVpnContainer
+    ? sanitizeIsolatedVpnVolume(prevSpec?.vpnDataVolume, `evpn-${slug}-data`)
+    : '';
+
+  if (allowVpnContainer) {
+    await runCmd('docker', ['volume', 'create', vpnConfigVolume], 10000);
+    await runCmd('docker', ['volume', 'create', vpnDataVolume], 10000);
+    emitLog(
+      `==> Admin isolated VPN container profile enabled (NET_ADMIN, SYS_PTRACE, /dev/net/tun, volumes ${vpnConfigVolume} & ${vpnDataVolume}, RAM ${memLimit}, CPU ${cpuLimit}, /dev/shm 512m — host IP isolated).\n`
+    );
+  } else if (allowBrowserProfile) {
     emitLog(`==> Admin browser workload profile enabled (RAM ${memLimit}, CPU ${cpuLimit}, PIDs ${pidsLimit}, /dev/shm 512m).\n`);
   }
 
@@ -2431,9 +2506,11 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
   // Persist or reuse per-app 0600 .env file (never passed as CLI -e flags)
   let envPath = '';
   let envKeys = [];
+  let nonEmptyEnvKeys = [];
   if (resolvedEnvEntries !== null) {
     envPath = writeTenantEnv(slug, resolvedEnvEntries) || '';
     envKeys = resolvedEnvEntries.map(e => e.key);
+    nonEmptyEnvKeys = resolvedEnvEntries.filter(e => String(e.value || '').trim() !== '').map(e => e.key);
     if (envKeys.length > 0) {
       emitLog(`==> Saved ${envKeys.length} environment variable(s) to 0600 env-file (keys: ${envKeys.join(', ')}).\n`);
     } else {
@@ -2444,6 +2521,7 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
     if (existingEnv.keys.length > 0) {
       envPath = existingEnv.envPath;
       envKeys = existingEnv.keys;
+      nonEmptyEnvKeys = existingEnv.entries.filter(e => String(e.value || '').trim() !== '').map(e => e.key);
       emitLog(`==> Preserved ${envKeys.length} existing environment variable(s) from saved .env.\n`);
     }
   }
@@ -2458,6 +2536,9 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
     cpuLimit,
     pidsLimit,
     allowBrowserProfile,
+    allowVpnContainer,
+    vpnConfigVolume,
+    vpnDataVolume,
     persistentDataDir,
     mountTarget,
     tenantDir: mountTarget ? tenantDir : '',
@@ -2467,7 +2548,7 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
     containerCmd,
   };
 
-  const dockerArgs = buildTenantDockerRunArgs(runSpec, envPath, envKeys);
+  const dockerArgs = buildTenantDockerRunArgs(runSpec, envPath, nonEmptyEnvKeys);
   const runRes = await runCmd('docker', dockerArgs, 90000);
   if (!runRes.ok) {
     return {
@@ -3516,7 +3597,10 @@ async function handleAdminAppsAction(res, body) {
         }
       }
       await runCmd('docker', ['rm', '-f', targetContainer], 20000);
-      const dockerArgs = buildTenantDockerRunArgs(spec, envPath, parsed.keys);
+      const nonEmptyKeys = parsed.entries
+        .filter(e => String(e.value || '').trim() !== '')
+        .map(e => e.key);
+      const dockerArgs = buildTenantDockerRunArgs(spec, envPath, nonEmptyKeys);
       const runRes = await runCmd('docker', dockerArgs, 90000);
       if (!runRes.ok) {
         return sendJson(res, 500, {
@@ -3540,6 +3624,8 @@ async function handleAdminAppsAction(res, body) {
       }
       await runCmd('docker', ['rm', '-f', targetContainer], 20000);
       await runCmd('docker', ['rmi', '-f', `tenant-img-${slug}:latest`], 20000);
+      // Clean up strictly per-slug isolated VPN volumes (never touches expressvpn-config / expressvpn-data)
+      await runCmd('docker', ['volume', 'rm', '-f', `evpn-${slug}-config`, `evpn-${slug}-data`], 15000);
       const envPaths = getTenantEnvPaths(slug);
       if (envPaths) {
         try { fs.unlinkSync(envPaths.envPath); } catch {}

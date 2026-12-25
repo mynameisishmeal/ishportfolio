@@ -586,6 +586,7 @@ export async function POST(request: Request) {
         typeof body?.hostname === 'string' ? body.hostname.trim().toLowerCase() : '';
       const vpnProfile =
         typeof body?.vpnProfile === 'string' ? body.vpnProfile.trim().toLowerCase() : '';
+      const vpnContainer = Boolean(body?.vpnContainer);
       const envText = typeof body?.envText === 'string' ? body.envText : undefined;
 
       if (!UPLOAD_ID_RE.test(uploadId)) {
@@ -626,10 +627,11 @@ export async function POST(request: Request) {
           uploadId,
           hostname,
           vpnProfile,
+          vpnContainer,
           ...(envText !== undefined ? { envText } : {}),
           adminOwned: true,
           async: true,
-          meta: { existingId, name: rawName, slug, hostname, vpnProfile, fileName },
+          meta: { existingId, name: rawName, slug, hostname, vpnProfile, vpnContainer, fileName },
         },
         25_000
       );

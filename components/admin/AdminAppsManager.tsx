@@ -765,6 +765,7 @@ export default function AdminAppsManager() {
         return;
       }
 
+      const isIsolatedVpn = newVpnProfile === '__isolated__';
       const res = await fetch('/api/admin/apps', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -775,7 +776,8 @@ export default function AdminAppsManager() {
           fileName: newAppZip.name,
           name: appName,
           hostname: fullHostname,
-          vpnProfile: newVpnProfile,
+          vpnProfile: isIsolatedVpn ? '' : newVpnProfile,
+          vpnContainer: isIsolatedVpn,
           ...(newEnvText.trim() ? { envText: newEnvText } : {}),
         }),
       });
@@ -1319,10 +1321,11 @@ export default function AdminAppsManager() {
                     onChange={e => setNewVpnProfile(e.target.value)}
                     className="w-full rounded-xl border border-white/10 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
                   >
-                    <option value="">Direct Host (Cloudflare HTTPS)</option>
+                    <option value="">Direct Host (Cloudflare HTTPS — auto-detects VPN Dockerfile)</option>
+                    <option value="__isolated__">Isolated VPN Container (NET_ADMIN + /dev/net/tun + HTTPS)</option>
                     {availableTenantVpns.map(v => (
                       <option key={v} value={v}>
-                        VPN Profile: expressvpn-{v}
+                        Shared VPN Sidecar: expressvpn-{v}
                       </option>
                     ))}
                   </select>
