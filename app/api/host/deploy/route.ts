@@ -188,6 +188,9 @@ export async function POST(request: Request) {
         url?: string;
         engine?: 'ubuntu_wasmer_cli' | 'ubuntu_docker';
         vpnAttached?: boolean;
+        vpnSlot?: number | null;
+        vpnRegion?: string;
+        vpnExitIp?: string;
         buildPlan?: import('@/lib/types').HostBuildPlan;
         buildLog?: string;
         error?: string;
@@ -202,6 +205,7 @@ export async function POST(request: Request) {
           zipBase64,
           hostname,
           ...(envText !== undefined ? { envText } : {}),
+          vpnRegion: reqDoc.egressMode === 'vpn' ? (reqDoc.vpnCountry || '').toLowerCase() : '',
           vpnProfile: reqDoc.egressMode === 'vpn' ? (reqDoc.vpnCountry || '').toLowerCase() : '',
         },
         300_000
@@ -209,6 +213,30 @@ export async function POST(request: Request) {
 
       if (agentRes.ok && agentRes.data) {
         const buildPlan = agentRes.data.buildPlan;
+        const hasPublicLiveUrl = Boolean(
+          agentRes.data.url &&
+            /^https?:\/\//i.test(agentRes.data.url) &&
+            !agentRes.data.url.includes('127.0.0.1') &&
+            !/^http:\/\/172\./i.test(agentRes.data.url)
+        );
+        if (hasPublicLiveUrl && agentRes.data.url) {
+          const updated = await updateHostingRequestAdmin(reqDoc.id, {
+            hostingStatus: 'live',
+            liveUrl: agentRes.data.url,
+            ...(buildPlan ? { buildPlan } : {}),
+            deploymentError: '',
+          });
+          return NextResponse.json({
+            success: true,
+            deployEngineUsed:
+              agentRes.data.engine || (engine === 'onshore' ? 'ubuntu_wasmer_cli' : 'ubuntu_docker'),
+            url: agentRes.data.url,
+            vpnAttached: Boolean(agentRes.data.vpnAttached),
+            vpnRegion: agentRes.data.vpnRegion || '',
+            buildPlan,
+            request: updated,
+          });
+        }
         if (agentRes.data.vpnAttached) {
           const updated = await updateHostingRequestAdmin(reqDoc.id, {
             hostingStatus: 'in_review',
@@ -222,22 +250,6 @@ export async function POST(request: Request) {
             buildPlan,
             message:
               'Container built & started on dedicated location profile; finalizing public HTTPS route.',
-            request: updated,
-          });
-        }
-        if (agentRes.data.url && /^https?:\/\//i.test(agentRes.data.url) && !agentRes.data.url.includes('127.0.0.1')) {
-          const updated = await updateHostingRequestAdmin(reqDoc.id, {
-            hostingStatus: 'live',
-            liveUrl: agentRes.data.url,
-            ...(buildPlan ? { buildPlan } : {}),
-            deploymentError: '',
-          });
-          return NextResponse.json({
-            success: true,
-            deployEngineUsed:
-              agentRes.data.engine || (engine === 'onshore' ? 'ubuntu_wasmer_cli' : 'ubuntu_docker'),
-            url: agentRes.data.url,
-            buildPlan,
             request: updated,
           });
         }

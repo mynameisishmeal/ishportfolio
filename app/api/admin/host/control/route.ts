@@ -15,6 +15,7 @@ import {
   buildCloudflareTunnelPreview,
   fetchAgentHealth,
   fetchAgentInventory,
+  fetchAgentVpnGateways,
   fetchAgentVpnProfiles,
   maskAgentSecret,
   RESERVED_HOST_PORTS,
@@ -69,14 +70,16 @@ export async function GET() {
     let liveHealth = null;
     let liveInventory = null;
     let liveVpnProfiles = null;
+    let liveVpnGateways = null;
     let agentConnected = false;
     let agentError = '';
 
     if (isConfigured) {
-      const [healthRes, invRes, vpnRes] = await Promise.all([
+      const [healthRes, invRes, vpnRes, gwRes] = await Promise.all([
         fetchAgentHealth(activeCfg),
         fetchAgentInventory(activeCfg),
         fetchAgentVpnProfiles(activeCfg),
+        fetchAgentVpnGateways(activeCfg),
       ]);
       if (healthRes.ok && healthRes.data) {
         agentConnected = true;
@@ -90,6 +93,9 @@ export async function GET() {
       if (vpnRes.ok && vpnRes.data) {
         liveVpnProfiles = vpnRes.data.profiles;
       }
+      if (gwRes.ok && gwRes.data) {
+        liveVpnGateways = gwRes.data;
+      }
     }
 
     return NextResponse.json({
@@ -101,6 +107,7 @@ export async function GET() {
         health: liveHealth,
         inventory: liveInventory,
         liveVpnProfiles,
+        liveVpnGateways,
       },
       projects,
       vpnProfiles,

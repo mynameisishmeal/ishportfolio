@@ -202,12 +202,24 @@ async function validateLiveVpnRegion(region) {
 }
 
 async function handleVpnRegions(res, forceRefresh = false) {
-  const live = await getLiveVpnRegions(forceRefresh);
+  const [live, gwSummary] = await Promise.all([
+    getLiveVpnRegions(forceRefresh),
+    listVpnGatewaySlots().catch(() => null),
+  ]);
   return sendJson(res, 200, {
     success: true,
     regions: live.items,
     count: live.items.length,
     sourceContainer: live.sourceContainer || null,
+    gatewaySummary: gwSummary
+      ? {
+          totalSlots: gwSummary.totalSlots,
+          loggedInSlots: gwSummary.loggedInSlots,
+          connectedSlots: gwSummary.connectedSlots,
+          freeSlots: gwSummary.freeSlots,
+          activeRegions: gwSummary.activeRegions,
+        }
+      : null,
     checkedAt: new Date(live.fetchedAt || Date.now()).toISOString(),
   });
 }
@@ -230,7 +242,7 @@ const PROTECTED_WORKLOADS = new Set([
 
 function isProtectedWorkload(name) {
   const clean = String(name || '').trim().toLowerCase();
-  return PROTECTED_WORKLOADS.has(clean) || clean.startsWith('kopi_broker_');
+  return PROTECTED_WORKLOADS.has(clean) || clean.startsWith('kopi_broker_') || clean.startsWith('vpn-gw-slot');
 }
 
 const CORE_SYSTEMD_SERVICES = ['kopi', 'cloudflared', 'mailbox-scanner', 'nginx', 'ssh'];
@@ -931,35 +943,8 @@ async function handleVpnLogin(res, profile, body) {
   }
 
   const containerName = `expressvpn-${cleanProfile}`;
-  // Pass activation code strictly via stdin (never argv / shell / logs)
-  const outcome = await new Promise(resolve => {
-    const child = spawn(
-      'docker',
-      ['exec', '-i', containerName, '/opt/expressvpn/bin/expressvpnctl', 'login'],
-      { shell: false, stdio: ['pipe', 'pipe', 'pipe'] }
-    );
-    let stderr = '';
-    const timer = setTimeout(() => {
-      child.kill('SIGTERM');
-      resolve({ ok: false, error: 'VPN login timed out.' });
-    }, 20000);
-
-    child.stderr.on('data', chunk => {
-      stderr += chunk.toString('utf8');
-    });
-    child.on('error', err => {
-      clearTimeout(timer);
-      resolve({ ok: false, error: err.message });
-    });
-    child.on('close', code => {
-      clearTimeout(timer);
-      if (code === 0) resolve({ ok: true });
-      else resolve({ ok: false, error: stderr.trim() || `VPN login exited with code ${code}` });
-    });
-
-    child.stdin.write(`${activationCode}\n`);
-    child.stdin.end();
-  });
+  // Pass activation code strictly via stdin -> ephemeral 0600 file inside container (never argv / logs)
+  const outcome = await runExpressVpnContainerLogin(containerName, activationCode);
 
   if (!outcome.ok) {
     return sendJson(res, 400, { success: false, error: outcome.error || 'VPN login failed.' });
@@ -1068,6 +1053,493 @@ async function handleVpnDelete(res, profile) {
   });
 }
 
+// ============================================================================
+// Dynamic Layer-3 Multi-Tenant VPN Gateway Slots (vpn-gw-slot1..30)
+// ============================================================================
+let vpnSlotMutexChain = Promise.resolve();
+function withVpnSlotMutex(fn) {
+  const next = vpnSlotMutexChain.then(fn, fn);
+  vpnSlotMutexChain = next.catch(() => {});
+  return next;
+}
+
+function parseVpnSlotNumber(raw) {
+  const s = String(raw ?? '').trim().toLowerCase().replace(/^vpn-gw-/, '').replace(/^slot/, '');
+  if (!/^\d+$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isInteger(n) && n >= 1 && n <= 30 ? n : null;
+}
+
+function runExpressVpnContainerLogin(containerName, activationCode) {
+  return new Promise(resolve => {
+    const child = spawn(
+      'docker',
+      [
+        'exec',
+        '-i',
+        containerName,
+        'sh',
+        '-c',
+        'umask 077; f="$(mktemp /tmp/evpn-login.XXXXXX)"; cat > "$f"; /opt/expressvpn/bin/expressvpnctl login "$f"; r=$?; rm -f "$f"; exit $r',
+      ],
+      { shell: false, stdio: ['pipe', 'pipe', 'pipe'] }
+    );
+    let stderr = '';
+    let stdout = '';
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      resolve({ ok: false, error: 'VPN login timed out.' });
+    }, 25000);
+
+    child.stdout.on('data', chunk => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', chunk => {
+      stderr += chunk.toString('utf8');
+    });
+    child.on('error', err => {
+      clearTimeout(timer);
+      resolve({ ok: false, error: err.message });
+    });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (code === 0) resolve({ ok: true });
+      else resolve({ ok: false, error: (stderr || stdout).trim() || `VPN login exited with code ${code}` });
+    });
+
+    child.stdin.write(`${activationCode}\n`);
+    child.stdin.end();
+  });
+}
+
+async function listAttachedTenantsOnSlot(slotNum) {
+  const netName = `vpn-net-slot${slotNum}`;
+  const res = await runCmd(
+    'docker',
+    ['network', 'inspect', '-f', '{{range .Containers}}{{.Name}}|{{.IPv4Address}}\n{{end}}', netName],
+    6000
+  );
+  if (!res.ok) return [];
+  const items = [];
+  for (const line of res.stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const [name, cidr] = trimmed.split('|');
+    if (name && name.startsWith('tenant-')) {
+      items.push({ name, ip: (cidr || '').split('/')[0] });
+    }
+  }
+  return items;
+}
+
+async function inspectVpnGatewaySlot(slotNum, containerState = 'running') {
+  const containerName = `vpn-gw-slot${slotNum}`;
+  const tenantNetwork = `vpn-net-slot${slotNum}`;
+  const transitNetwork = `vpn-transit-slot${slotNum}`;
+  const subnet = `172.30.${slotNum}.0/24`;
+  const gatewayIp = `172.31.${slotNum}.2`;
+  const attached = await listAttachedTenantsOnSlot(slotNum);
+  const attachedTenants = attached.map(a => a.name);
+
+  if (containerState !== 'running') {
+    return {
+      slot: slotNum,
+      name: `slot${slotNum}`,
+      containerName,
+      tenantNetwork,
+      transitNetwork,
+      subnet,
+      gatewayIp,
+      containerState,
+      status: 'stopped',
+      loggedIn: false,
+      region: '',
+      exitIp: '',
+      tunUp: false,
+      dnsServer: '',
+      attachedTenants,
+    };
+  }
+
+  const [stRes, tunRes, dnsRes] = await Promise.all([
+    runCmd('docker', ['exec', containerName, '/opt/expressvpn/bin/expressvpnctl', 'status'], 8000),
+    runCmd('docker', ['exec', containerName, 'ip', 'link', 'show', 'tun0'], 5000),
+    runCmd(
+      'docker',
+      ['exec', containerName, 'awk', '/^nameserver[[:space:]]+/{print $2}', '/etc/resolv.conf'],
+      5000
+    ),
+  ]);
+
+  const raw = `${stRes.stdout}\n${stRes.stderr}`.trim();
+  const tunUp = Boolean(tunRes.ok);
+  const dnsLines = (dnsRes.ok ? dnsRes.stdout : '')
+    .split(/\r?\n/)
+    .map(s => s.trim())
+    .filter(ip => ip && !ip.startsWith('127.') && !/^172\.(17|28|30|31)\./.test(ip));
+  const dnsServer = dnsLines[0] || '';
+
+  let status = 'unknown';
+  let loggedIn = true;
+  let region = '';
+  let exitIp = '';
+
+  const connMatch = raw.match(/Connected to\s+([^\r\n]+)/i);
+  if (connMatch) {
+    status = 'connected';
+    region = connMatch[1].trim().toLowerCase();
+  } else if (/Not logged in/i.test(raw)) {
+    status = 'not_logged_in';
+    loggedIn = false;
+  } else if (/Disconnected|Not connected/i.test(raw)) {
+    status = 'disconnected';
+  } else if (/Connecting|Reconnecting/i.test(raw)) {
+    status = 'connecting';
+  }
+
+  if (status === 'connected') {
+    const ipRes = await runCmd(
+      'docker',
+      ['exec', containerName, '/opt/expressvpn/bin/expressvpnctl', 'get', 'vpnip'],
+      6000
+    );
+    const candidate = (ipRes.stdout || '').trim();
+    if (IP_OUTPUT_RE.test(candidate)) exitIp = candidate;
+  }
+
+  return {
+    slot: slotNum,
+    name: `slot${slotNum}`,
+    containerName,
+    tenantNetwork,
+    transitNetwork,
+    subnet,
+    gatewayIp,
+    containerState,
+    status,
+    loggedIn,
+    region,
+    exitIp,
+    tunUp,
+    dnsServer,
+    attachedTenants,
+  };
+}
+
+async function listVpnGatewaySlots() {
+  const dockerState = await listDockerContainers();
+  if (!dockerState.available) {
+    return {
+      available: false,
+      slots: [],
+      totalSlots: 0,
+      loggedInSlots: 0,
+      connectedSlots: 0,
+      freeSlots: 0,
+      activeRegions: [],
+    };
+  }
+  const gwContainers = dockerState.containers
+    .map(c => ({ container: c, slot: parseVpnSlotNumber(c.name) }))
+    .filter(x => x.container.name.startsWith('vpn-gw-slot') && x.slot !== null)
+    .sort((a, b) => a.slot - b.slot);
+
+  const slots = await Promise.all(
+    gwContainers.map(x => inspectVpnGatewaySlot(x.slot, x.container.state))
+  );
+
+  const loggedInSlots = slots.filter(s => s.containerState === 'running' && s.loggedIn).length;
+  const connectedSlots = slots.filter(s => s.status === 'connected' && s.tunUp).length;
+  const freeSlots = slots.filter(
+    s => s.containerState === 'running' && s.loggedIn && s.attachedTenants.length === 0
+  ).length;
+  const activeRegions = Array.from(
+    new Set(slots.filter(s => s.status === 'connected' && s.tunUp && s.region).map(s => s.region))
+  );
+
+  return {
+    available: true,
+    slots,
+    totalSlots: slots.length,
+    loggedInSlots,
+    connectedSlots,
+    freeSlots,
+    activeRegions,
+  };
+}
+
+async function ensureVpnGatewaySlotReady(slotNum) {
+  const state = await inspectVpnGatewaySlot(slotNum, 'running');
+  if (state.status !== 'connected' || !state.tunUp) {
+    return {
+      ok: false,
+      state,
+      error: `Fail-closed block: vpn-gw-slot${slotNum} is ${state.status} (tun0 ${state.tunUp ? 'up' : 'down'}).`,
+    };
+  }
+  await runCmd(
+    'docker',
+    ['exec', `vpn-gw-slot${slotNum}`, '/usr/local/sbin/vpn-gw-entrypoint', '--sync-only'],
+    8000
+  );
+  return { ok: true, state };
+}
+
+async function connectVpnGatewaySlot(slotNum, region, emitLog = null) {
+  const containerName = `vpn-gw-slot${slotNum}`;
+  emitLog?.(`==> Connecting ${containerName} to ExpressVPN region "${region}"...\n`);
+  await runCmd(
+    'docker',
+    ['exec', containerName, '/opt/expressvpn/bin/expressvpnctl', 'disconnect'],
+    12000
+  );
+  const connRes = await runCmd(
+    'docker',
+    ['exec', containerName, '/opt/expressvpn/bin/expressvpnctl', 'connect', region],
+    30000
+  );
+  if (!connRes.ok) {
+    return {
+      ok: false,
+      error: connRes.stderr || connRes.stdout || `Could not connect ${containerName} to ${region}.`,
+    };
+  }
+
+  let live = null;
+  for (let i = 0; i < 12; i += 1) {
+    live = await inspectVpnGatewaySlot(slotNum, 'running');
+    if (live.status === 'connected' && live.tunUp && live.dnsServer) break;
+    await new Promise(r => setTimeout(r, 1500));
+  }
+
+  await runCmd(
+    'docker',
+    ['exec', containerName, '/usr/local/sbin/vpn-gw-entrypoint', '--sync-only'],
+    8000
+  );
+  live = await inspectVpnGatewaySlot(slotNum, 'running');
+  if (live.status !== 'connected' || !live.tunUp) {
+    return {
+      ok: false,
+      error: `Fail-closed block: ${containerName} did not establish tun0 for "${region}" (status: ${live.status}).`,
+      state: live,
+    };
+  }
+  return { ok: true, state: live };
+}
+
+async function allocateFreeVpnSlotIp(slotNum, preferredIp = '', slug = '') {
+  const prefix = `172.30.${slotNum}.`;
+  const used = new Set();
+
+  const attached = await listAttachedTenantsOnSlot(slotNum);
+  for (const item of attached) {
+    if (slug && item.name === `tenant-${slug}`) continue;
+    if (item.ip && item.ip.startsWith(prefix)) used.add(item.ip);
+  }
+
+  const routes = loadTenantRoutes();
+  for (const entry of Object.values(routes)) {
+    if (slug && entry?.slug === slug) continue;
+    if (typeof entry?.host === 'string' && entry.host.startsWith(prefix)) {
+      used.add(entry.host);
+    }
+  }
+
+  if (preferredIp && preferredIp.startsWith(prefix)) {
+    const last = Number(preferredIp.slice(prefix.length));
+    if (Number.isInteger(last) && last >= 10 && last <= 250 && !used.has(preferredIp)) {
+      return preferredIp;
+    }
+  }
+
+  for (let hostOctet = 10; hostOctet <= 250; hostOctet += 1) {
+    const candidate = `${prefix}${hostOctet}`;
+    if (!used.has(candidate)) return candidate;
+  }
+  return null;
+}
+
+async function resolveOrAssignVpnGatewaySlot(requestedRegionRaw, slug, emitLog = null) {
+  return withVpnSlotMutex(async () => {
+    const check = await validateLiveVpnRegion(requestedRegionRaw);
+    if (!check.ok || !check.region) {
+      return { ok: false, status: 400, error: check.error || 'Invalid VPN region.' };
+    }
+    const targetRegion = check.region;
+    const inventory = await listVpnGatewaySlots();
+    if (!inventory.available) {
+      return { ok: false, status: 503, error: 'Docker daemon is unavailable.' };
+    }
+
+    const runningLoggedIn = inventory.slots.filter(s => s.containerState === 'running' && s.loggedIn);
+    if (runningLoggedIn.length === 0) {
+      return {
+        ok: false,
+        status: 503,
+        error:
+          'No authenticated VPN gateway slots (vpn-gw-slot1..N) are online yet. Create and log in a gateway slot in Admin -> Hosting -> VPN.',
+      };
+    }
+
+    // 1. Reuse an already-connected slot matching the exact requested region (unlimited apps share 1 slot)
+    const warmMatch = runningLoggedIn.find(
+      s => s.status === 'connected' && s.tunUp && s.region === targetRegion
+    );
+    if (warmMatch) {
+      const verified = await ensureVpnGatewaySlotReady(warmMatch.slot);
+      if (verified.ok) {
+        emitLog?.(`==> Reusing live VPN gateway slot ${warmMatch.slot} (${warmMatch.region}, IP ${warmMatch.exitIp || 'active'}).\n`);
+        return { ok: true, slot: verified.state, switched: false };
+      }
+    }
+
+    // 2. Auto-switch a free logged-in slot (0 OTHER attached tenants) to the customer's chosen region
+    const selfContainer = `tenant-${slug}`;
+    const freeCandidates = runningLoggedIn
+      .filter(s => s.attachedTenants.filter(name => name !== selfContainer).length === 0)
+      .sort((a, b) => {
+        // Prefer disconnected/idle slots first before switching a connected idle slot
+        const aScore = a.status === 'connected' ? 1 : 0;
+        const bScore = b.status === 'connected' ? 1 : 0;
+        return aScore - bScore || a.slot - b.slot;
+      });
+
+    if (freeCandidates.length > 0) {
+      const chosen = freeCandidates[0];
+      const conn = await connectVpnGatewaySlot(chosen.slot, targetRegion, emitLog);
+      if (!conn.ok) {
+        return { ok: false, status: 503, error: conn.error };
+      }
+      emitLog?.(`==> Assigned VPN gateway slot ${chosen.slot} -> ${conn.state.region} (exit IP ${conn.state.exitIp || 'active'}).\n`);
+      return { ok: true, slot: conn.state, switched: true };
+    }
+
+    // 3. All logged-in slots currently serve other active customer regions
+    const activeList = inventory.activeRegions.length > 0 ? inventory.activeRegions.join(', ') : 'none';
+    return {
+      ok: false,
+      status: 503,
+      error: `All ${runningLoggedIn.length} VPN gateway slot(s) are currently serving other active regions (${activeList}). Pick one of those active regions for instant deploy, or add another gateway slot in Admin.`,
+    };
+  });
+}
+
+async function handleListVpnGateways(res) {
+  const inventory = await listVpnGatewaySlots();
+  if (!inventory.available) {
+    return sendJson(res, 503, { success: false, error: 'Docker daemon is unavailable.' });
+  }
+  return sendJson(res, 200, {
+    success: true,
+    ...inventory,
+    checkedAt: new Date().toISOString(),
+  });
+}
+
+async function handleVpnGatewayLogin(res, rawSlot, body) {
+  const slotNum = parseVpnSlotNumber(rawSlot);
+  if (!slotNum) {
+    return sendJson(res, 400, { success: false, error: 'Invalid gateway slot number (use 1..30).' });
+  }
+  const activationCode = String(body?.activationCode || '').trim();
+  if (!activationCode || activationCode.length < 10 || activationCode.length > 128) {
+    return sendJson(res, 400, { success: false, error: 'Invalid ExpressVPN activation code.' });
+  }
+  const containerName = `vpn-gw-slot${slotNum}`;
+  const outcome = await runExpressVpnContainerLogin(containerName, activationCode);
+  if (!outcome.ok) {
+    return sendJson(res, 400, { success: false, error: outcome.error || 'Gateway login failed.' });
+  }
+  await runCmd('docker', ['exec', containerName, '/opt/expressvpn/bin/expressvpnctl', 'background', 'enable'], 8000);
+  await runCmd('docker', ['exec', containerName, '/opt/expressvpn/bin/expressvpnctl', 'set', 'allowlan', 'true'], 8000);
+  const state = await inspectVpnGatewaySlot(slotNum, 'running');
+  return sendJson(res, 200, {
+    success: true,
+    message: `Authenticated ${containerName}.`,
+    slot: state,
+  });
+}
+
+async function handleVpnGatewayConnect(res, rawSlot, body) {
+  const slotNum = parseVpnSlotNumber(rawSlot);
+  if (!slotNum) {
+    return sendJson(res, 400, { success: false, error: 'Invalid gateway slot number (use 1..30).' });
+  }
+  const rawRegion = String(body?.region || '').trim().toLowerCase();
+  const force = Boolean(body?.force);
+  const check = await validateLiveVpnRegion(rawRegion);
+  if (!check.ok || !check.region) {
+    return sendJson(res, 400, { success: false, error: check.error || 'Invalid VPN region.' });
+  }
+  const current = await inspectVpnGatewaySlot(slotNum, 'running');
+  if (current.attachedTenants.length > 0 && current.region !== check.region && !force) {
+    return sendJson(res, 409, {
+      success: false,
+      error: `Refused: vpn-gw-slot${slotNum} has active tenants (${current.attachedTenants.join(', ')}) on "${current.region}".`,
+    });
+  }
+  const conn = await connectVpnGatewaySlot(slotNum, check.region);
+  if (!conn.ok) {
+    return sendJson(res, 400, { success: false, error: conn.error });
+  }
+  return sendJson(res, 200, {
+    success: true,
+    message: `Connected vpn-gw-slot${slotNum} to ${conn.state.region}${conn.state.exitIp ? ` (${conn.state.exitIp})` : ''}.`,
+    slot: conn.state,
+  });
+}
+
+async function handleVpnGatewayDisconnect(res, rawSlot, body) {
+  const slotNum = parseVpnSlotNumber(rawSlot);
+  if (!slotNum) {
+    return sendJson(res, 400, { success: false, error: 'Invalid gateway slot number (use 1..30).' });
+  }
+  const force = Boolean(body?.force);
+  const current = await inspectVpnGatewaySlot(slotNum, 'running');
+  if (current.attachedTenants.length > 0 && !force) {
+    return sendJson(res, 409, {
+      success: false,
+      error: `Refused: vpn-gw-slot${slotNum} has active tenants (${current.attachedTenants.join(', ')}).`,
+    });
+  }
+  const containerName = `vpn-gw-slot${slotNum}`;
+  await runCmd('docker', ['exec', containerName, '/opt/expressvpn/bin/expressvpnctl', 'disconnect'], 15000);
+  await runCmd('docker', ['exec', containerName, '/usr/local/sbin/vpn-gw-entrypoint', '--sync-only'], 8000);
+  const state = await inspectVpnGatewaySlot(slotNum, 'running');
+  return sendJson(res, 200, {
+    success: true,
+    message: `Disconnected ${containerName}.`,
+    slot: state,
+  });
+}
+
+async function handleVpnGatewayLogout(res, rawSlot) {
+  const slotNum = parseVpnSlotNumber(rawSlot);
+  if (!slotNum) {
+    return sendJson(res, 400, { success: false, error: 'Invalid gateway slot number (use 1..30).' });
+  }
+  const current = await inspectVpnGatewaySlot(slotNum, 'running');
+  if (current.attachedTenants.length > 0) {
+    return sendJson(res, 409, {
+      success: false,
+      error: `Refused: vpn-gw-slot${slotNum} has active tenants (${current.attachedTenants.join(', ')}).`,
+    });
+  }
+  const containerName = `vpn-gw-slot${slotNum}`;
+  const run = await runCmd('docker', ['exec', containerName, '/opt/expressvpn/bin/expressvpnctl', 'logout'], 15000);
+  await runCmd('docker', ['exec', containerName, '/usr/local/sbin/vpn-gw-entrypoint', '--sync-only'], 8000);
+  if (!run.ok) {
+    return sendJson(res, 400, { success: false, error: run.stderr || 'Gateway logout failed.' });
+  }
+  const state = await inspectVpnGatewaySlot(slotNum, 'running');
+  return sendJson(res, 200, {
+    success: true,
+    message: `Logged out ${containerName} (ExpressVPN device slot freed).`,
+    slot: state,
+  });
+}
+
 async function handleProjectAction(res, target, action, body) {
   if (!TARGET_RE.test(target)) {
     return sendJson(res, 400, { success: false, error: 'Invalid project target name.' });
@@ -1084,16 +1556,25 @@ async function handleProjectAction(res, target, action, body) {
   }
 
   // Fail-closed invariant: refuse starting a VPN-dependent Docker container unless VPN is Connected
-  if (runtimeType === 'docker' && (action === 'start' || action === 'restart') && vpnProfile) {
-    if (!PROFILE_RE.test(vpnProfile)) {
-      return sendJson(res, 400, { success: false, error: 'Invalid VPN profile name.' });
-    }
-    const vpnState = await inspectVpnContainer(`expressvpn-${vpnProfile}`, 'running');
-    if (vpnState.status !== 'connected') {
-      return sendJson(res, 409, {
-        success: false,
-        error: `Fail-closed guard: Refused to ${action} "${target}" because expressvpn-${vpnProfile} is "${vpnState.status}" (must be connected).`,
-      });
+  if (runtimeType === 'docker' && (action === 'start' || action === 'restart')) {
+    const netInspect = await runCmd('docker', ['inspect', '--format', '{{.HostConfig.NetworkMode}}', target], 6000);
+    const slotMatch = netInspect.ok ? netInspect.stdout.trim().match(/^vpn-net-slot(\d+)$/) : null;
+    if (slotMatch) {
+      const check = await ensureVpnGatewaySlotReady(Number(slotMatch[1]));
+      if (!check.ok) {
+        return sendJson(res, 409, { success: false, error: check.error });
+      }
+    } else if (vpnProfile) {
+      if (!PROFILE_RE.test(vpnProfile)) {
+        return sendJson(res, 400, { success: false, error: 'Invalid VPN profile name.' });
+      }
+      const vpnState = await inspectVpnContainer(`expressvpn-${vpnProfile}`, 'running');
+      if (vpnState.status !== 'connected') {
+        return sendJson(res, 409, {
+          success: false,
+          error: `Fail-closed guard: Refused to ${action} "${target}" because expressvpn-${vpnProfile} is "${vpnState.status}" (must be connected).`,
+        });
+      }
     }
   }
 
@@ -2036,7 +2517,7 @@ function sanitizeIsolatedVpnVolume(name, fallback) {
 }
 
 function buildTenantDockerRunArgs(spec, envPath, nonEmptyEnvKeys = []) {
-  const useIsolatedVpn = Boolean(spec.allowVpnContainer) && !spec.vpnProfile;
+  const useIsolatedVpn = Boolean(spec.allowVpnContainer) && !spec.vpnProfile && !spec.vpnSlot;
   const dockerArgs = [
     'run', '-d',
     '--name', spec.containerName,
@@ -2092,7 +2573,13 @@ function buildTenantDockerRunArgs(spec, envPath, nonEmptyEnvKeys = []) {
     dockerArgs.push(...spec.extraVolumes);
   }
 
-  if (spec.vpnProfile) {
+  if (spec.vpnSlot && spec.vpnTenantIp) {
+    dockerArgs.push(
+      '--network', `vpn-net-slot${spec.vpnSlot}`,
+      '--ip', spec.vpnTenantIp,
+      '--dns', `172.31.${spec.vpnSlot}.2`
+    );
+  } else if (spec.vpnProfile) {
     dockerArgs.push('--network', `container:expressvpn-${spec.vpnProfile}`);
   } else if (spec.internalPort && spec.containerPort) {
     dockerArgs.push('--network', 'host-tenants-net', '-p', `127.0.0.1:${spec.internalPort}:${spec.containerPort}`);
@@ -2119,6 +2606,12 @@ async function inferRunSpecFromContainer(containerName, slug) {
     const vpnProfile = netMode.startsWith('container:expressvpn-')
       ? netMode.replace(/^container:expressvpn-/, '')
       : '';
+    const vpnSlotMatch = netMode.match(/^vpn-net-slot(\d+)$/);
+    const vpnSlot = vpnSlotMatch ? Number(vpnSlotMatch[1]) : null;
+    const vpnTenantIp =
+      vpnSlot && info.NetworkSettings?.Networks?.[netMode]?.IPAddress
+        ? String(info.NetworkSettings.Networks[netMode].IPAddress)
+        : '';
     let internalPort = null;
     let containerPort = 80;
     const pb = hc.PortBindings || {};
@@ -2127,6 +2620,15 @@ async function inferRunSpecFromContainer(containerName, slug) {
         containerPort = parseInt(cPortKey, 10) || 80;
         internalPort = parseInt(bindings[0].HostPort, 10) || null;
         break;
+      }
+    }
+    if (vpnSlot && !internalPort) {
+      const routes = loadTenantRoutes();
+      for (const entry of Object.values(routes)) {
+        if (entry?.slug === slug && entry?.port) {
+          containerPort = Number(entry.port) || 80;
+          break;
+        }
       }
     }
     const extraVolumes = [];
@@ -2174,6 +2676,8 @@ async function inferRunSpecFromContainer(containerName, slug) {
       tenantDir: '',
       extraVolumes,
       vpnProfile,
+      vpnSlot,
+      vpnTenantIp,
       containerCmd: [],
     };
   } catch {
@@ -2200,7 +2704,7 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
   const zipBase64 = typeof body?.zipBase64 === 'string' ? body.zipBase64 : '';
   const uploadId = typeof body?.uploadId === 'string' ? body.uploadId.trim() : '';
   const hostname = String(body?.hostname || '').trim().toLowerCase();
-  const vpnProfile = String(body?.vpnProfile || '').trim().toLowerCase();
+  const rawVpnRequest = String(body?.vpnRegion || body?.vpnProfile || '').trim().toLowerCase();
   const requestedPort = Number(body?.internalPort);
 
   if (!SLUG_RE.test(slug) || (!zipBase64 && !uploadId)) {
@@ -2222,20 +2726,8 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
     }
     resolvedEnvEntries = parsedEnv.entries;
   }
-  if (vpnProfile) {
-    if (!PROFILE_RE.test(vpnProfile)) {
-      return { status: 400, payload: { success: false, ok: false, error: 'Invalid VPN profile name.' } };
-    }
-    if (vpnProfile === 'italy' || PROTECTED_WORKLOADS.has(`expressvpn-${vpnProfile}`)) {
-      return {
-        status: 403,
-        payload: {
-          success: false,
-          ok: false,
-          error: 'Cannot attach tenant containers to protected expressvpn-italy (used by Mailbox Scanner). Create a dedicated tenant location profile first.',
-        },
-      };
-    }
+  if (rawVpnRequest && !REGION_RE.test(rawVpnRequest)) {
+    return { status: 400, payload: { success: false, ok: false, error: 'Invalid VPN region format.' } };
   }
 
   const tenantBase = '/home/ab/hosted-tenants';
@@ -2333,32 +2825,39 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
   }
 
   // Offshore hardened Docker deployment
-  const internalPort = await allocateFreeTenantPort(requestedPort, hostname);
-  if (!internalPort) {
-    return { status: 503, payload: { success: false, ok: false, error: 'No free tenant ports available (3200-3999).' } };
-  }
+  const containerName = `tenant-${slug}`;
+  const prevSpec = readTenantRunSpec(slug) || (await inferRunSpecFromContainer(containerName, slug));
 
-  // Fail-closed VPN readiness verification when a custom location profile is requested
-  if (vpnProfile) {
-    const vpnStatus = await runCmd(
-      'docker',
-      ['exec', `expressvpn-${vpnProfile}`, '/opt/expressvpn/bin/expressvpnctl', 'status'],
-      10000
-    );
-    if (!vpnStatus.ok || !/connected to/i.test(vpnStatus.stdout)) {
+  // If a VPN region was requested, resolve/auto-switch a Layer-3 VPN gateway slot (fail-closed)
+  let assignedVpnSlot = null;
+  let vpnTenantIp = '';
+  let internalPort = null;
+
+  if (rawVpnRequest) {
+    setStage('vpn');
+    const slotRes = await resolveOrAssignVpnGatewaySlot(rawVpnRequest, slug, emitLog);
+    if (!slotRes.ok) {
+      return {
+        status: slotRes.status || 503,
+        payload: { success: false, ok: false, error: slotRes.error },
+      };
+    }
+    assignedVpnSlot = slotRes.slot;
+    const preferredIp = prevSpec?.vpnSlot === assignedVpnSlot.slot ? (prevSpec.vpnTenantIp || '') : '';
+    vpnTenantIp = await allocateFreeVpnSlotIp(assignedVpnSlot.slot, preferredIp, slug);
+    if (!vpnTenantIp) {
       return {
         status: 503,
-        payload: {
-          success: false,
-          ok: false,
-          error: `Fail-closed block: location profile "expressvpn-${vpnProfile}" is not connected.`,
-        },
+        payload: { success: false, ok: false, error: `No free static IPs remaining on vpn-net-slot${assignedVpnSlot.slot}.` },
       };
+    }
+  } else {
+    internalPort = await allocateFreeTenantPort(requestedPort, hostname);
+    if (!internalPort) {
+      return { status: 503, payload: { success: false, ok: false, error: 'No free tenant ports available (3200-3999).' } };
     }
   }
 
-  const containerName = `tenant-${slug}`;
-  const prevSpec = readTenantRunSpec(slug) || (await inferRunSpecFromContainer(containerName, slug));
   await runCmd('docker', ['rm', '-f', containerName], 15000);
 
   const { phpIniPath, phpApacheConf, staticHttpdConf } = ensureTenantConfigFiles();
@@ -2450,7 +2949,7 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
   // Only HMAC-verified Admin deploys (body.adminOwned === true) can unlock elevated browser or isolated VPN container caps
   const allowVpnContainer =
     Boolean(body?.adminOwned) &&
-    !vpnProfile &&
+    !rawVpnRequest &&
     (Boolean(body?.vpnContainer) || Boolean(plan.isVpnContainerWorkload) || Boolean(prevSpec?.allowVpnContainer));
   const allowBrowserProfile =
     Boolean(body?.adminOwned) && (Boolean(plan.isBrowserWorkload) || allowVpnContainer);
@@ -2531,7 +3030,7 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
     containerName,
     image,
     containerPort,
-    internalPort: vpnProfile ? null : internalPort,
+    internalPort: assignedVpnSlot ? null : internalPort,
     memLimit,
     cpuLimit,
     pidsLimit,
@@ -2543,10 +3042,23 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
     mountTarget,
     tenantDir: mountTarget ? tenantDir : '',
     extraVolumes,
-    vpnProfile,
+    vpnProfile: '',
+    vpnSlot: assignedVpnSlot ? assignedVpnSlot.slot : null,
+    vpnTenantIp: assignedVpnSlot ? vpnTenantIp : '',
+    vpnRegion: assignedVpnSlot ? assignedVpnSlot.region : '',
     hostname,
     containerCmd,
   };
+
+  if (assignedVpnSlot) {
+    const preStart = await ensureVpnGatewaySlotReady(assignedVpnSlot.slot);
+    if (!preStart.ok) {
+      return {
+        status: 503,
+        payload: { success: false, ok: false, buildPlan: publicBuildPlan, buildLog, error: preStart.error },
+      };
+    }
+  }
 
   const dockerArgs = buildTenantDockerRunArgs(runSpec, envPath, nonEmptyEnvKeys);
   const runRes = await runCmd('docker', dockerArgs, 90000);
@@ -2565,11 +3077,19 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
 
   writeTenantRunSpec(slug, runSpec);
 
-  if (hostname && !vpnProfile) {
-    saveTenantRoute(hostname, '127.0.0.1', internalPort, slug);
+  if (hostname) {
+    if (assignedVpnSlot && vpnTenantIp) {
+      saveTenantRoute(hostname, vpnTenantIp, containerPort, slug);
+    } else if (internalPort) {
+      saveTenantRoute(hostname, '127.0.0.1', internalPort, slug);
+    }
   }
 
-  const finalUrl = hostname && !vpnProfile ? `https://${hostname}` : `http://127.0.0.1:${internalPort}`;
+  const finalUrl = hostname
+    ? `https://${hostname}`
+    : assignedVpnSlot && vpnTenantIp
+      ? `http://${vpnTenantIp}:${containerPort}`
+      : `http://127.0.0.1:${internalPort}`;
   emitLog(`==> Deployed ${containerName} (${finalUrl})\n`);
 
   return {
@@ -2579,8 +3099,12 @@ async function runDeployZipCore(body, onLog = null, onStage = null) {
       ok: true,
       engine: 'ubuntu_docker',
       containerName,
-      internalPort: vpnProfile ? null : internalPort,
-      vpnAttached: Boolean(vpnProfile),
+      internalPort: assignedVpnSlot ? null : internalPort,
+      vpnAttached: Boolean(assignedVpnSlot),
+      vpnSlot: assignedVpnSlot ? assignedVpnSlot.slot : null,
+      vpnRegion: assignedVpnSlot ? assignedVpnSlot.region : '',
+      vpnExitIp: assignedVpnSlot ? assignedVpnSlot.exitIp : '',
+      vpnTenantIp: assignedVpnSlot ? vpnTenantIp : '',
       envCount: envKeys.length,
       envKeys,
       buildPlan: publicBuildPlan,
@@ -3538,6 +4062,16 @@ async function handleAdminAppsAction(res, body) {
       return await handleProjectEgressCheck(res, targetContainer);
     }
     if (action === 'start' || action === 'stop' || action === 'restart') {
+      if (action === 'start' || action === 'restart') {
+        const slug = targetContainer.replace(/^tenant-/, '');
+        const existingSpec = readTenantRunSpec(slug) || (await inferRunSpecFromContainer(targetContainer, slug));
+        if (existingSpec?.vpnSlot) {
+          const check = await ensureVpnGatewaySlotReady(existingSpec.vpnSlot);
+          if (!check.ok) {
+            return sendJson(res, 409, { success: false, error: check.error });
+          }
+        }
+      }
       const r = await runCmd('docker', [action, targetContainer], 20000);
       return sendJson(res, r.ok ? 200 : 400, {
         success: r.ok,
@@ -3583,7 +4117,15 @@ async function handleAdminAppsAction(res, body) {
           message: `Saved ${parsed.keys.length} env var(s). Redeploy ZIP to apply to a missing container.`,
         });
       }
-      if (spec.vpnProfile) {
+      if (spec.vpnSlot) {
+        const check = await ensureVpnGatewaySlotReady(spec.vpnSlot);
+        if (!check.ok) {
+          return sendJson(res, 409, {
+            success: false,
+            error: `Saved .env, but refused to restart container: ${check.error}`,
+          });
+        }
+      } else if (spec.vpnProfile) {
         const vpnStatus = await runCmd(
           'docker',
           ['exec', `expressvpn-${spec.vpnProfile}`, '/opt/expressvpn/bin/expressvpnctl', 'status'],
@@ -3857,6 +4399,18 @@ const server = http.createServer(async (req, res) => {
     }
     if (method === 'GET' && pathname === '/api/vpn/profiles') {
       return await handleListVpnProfiles(res);
+    }
+    if (method === 'GET' && pathname === '/api/vpn-gateways') {
+      return await handleListVpnGateways(res);
+    }
+    const vpnGwActionMatch = pathname.match(/^\/api\/vpn-gateways\/([^/]+)\/(login|connect|disconnect|logout)$/);
+    if (method === 'POST' && vpnGwActionMatch) {
+      const [, rawSlot, action] = vpnGwActionMatch;
+      const slot = decodeURIComponent(rawSlot);
+      if (action === 'login') return await handleVpnGatewayLogin(res, slot, jsonBody);
+      if (action === 'connect') return await handleVpnGatewayConnect(res, slot, jsonBody);
+      if (action === 'disconnect') return await handleVpnGatewayDisconnect(res, slot, jsonBody);
+      if (action === 'logout') return await handleVpnGatewayLogout(res, slot);
     }
     if (method === 'GET' && pathname === '/api/vpn/regions') {
       return await handleVpnRegions(res, parsedUrl.searchParams.get('refresh') === '1');

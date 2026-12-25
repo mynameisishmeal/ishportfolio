@@ -19,6 +19,7 @@ import type {
 import type {
   AgentHealthResponse,
   AgentInventoryResponse,
+  AgentVpnGatewayInventory,
   AgentVpnProfileLive,
 } from '@/lib/host-agent';
 import {
@@ -64,6 +65,7 @@ export interface ControlPlanePayload {
     health: AgentHealthResponse | null;
     inventory: AgentInventoryResponse | null;
     liveVpnProfiles: AgentVpnProfileLive[] | null;
+    liveVpnGateways?: AgentVpnGatewayInventory | null;
   };
   projects: HostedProject[];
   vpnProfiles: VpnProfileRecord[];
@@ -1177,12 +1179,41 @@ export function HostVpnTab({
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [loginTarget, setLoginTarget] = useState<string | null>(null);
+  const [gwLoginSlot, setGwLoginSlot] = useState<number | null>(null);
+  const [gwRegionBySlot, setGwRegionBySlot] = useState<Record<number, string>>({});
   const [activationCode, setActivationCode] = useState('');
 
   const liveList = data.agent.liveVpnProfiles || [];
+  const gatewayData = data.agent.liveVpnGateways || null;
+  const gatewaySlots = gatewayData?.slots || [];
   const mergedNames = Array.from(
     new Set([...liveList.map(l => l.name), ...data.vpnProfiles.map(r => r.name)])
   );
+
+  const runGatewayAction = async (payload: Record<string, unknown>) => {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const res = await fetch('/api/admin/host/vpn-gateways', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok || !json?.success) {
+        setMsg({ type: 'err', text: json?.error || 'Gateway action failed.' });
+      } else {
+        setMsg({ type: 'ok', text: json.message || 'Gateway action completed.' });
+        setActivationCode('');
+        setGwLoginSlot(null);
+        await onRefresh();
+      }
+    } catch {
+      setMsg({ type: 'err', text: 'Network error calling VPN gateway endpoint.' });
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const runVpnAction = async (payload: Record<string, unknown>) => {
     setBusy(true);
@@ -1222,6 +1253,143 @@ export function HostVpnTab({
           deletion because Mailbox Scanner shares its network namespace. Activation codes are piped
           ephemerally via stdin and are never stored in MongoDB or audit logs.
         </p>
+      </div>
+
+      {/* Customer Auto-Switching Layer-3 VPN Gateway Slots */}
+      <div className="rounded-2xl border border-emerald-500/25 bg-zinc-900/60 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-display text-sm font-bold text-zinc-100">
+              Customer Multi-Tenant VPN Gateway Slots (Auto-Switching)
+            </h3>
+            <p className="mt-0.5 text-xs text-zinc-400">
+              Customers pick any region; unlimited apps share an active region slot, and empty slots
+              auto-switch to new regions on deploy with live HTTPS routing.
+            </p>
+          </div>
+          {gatewayData ? (
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <span className="rounded-full border border-white/10 bg-zinc-950 px-2.5 py-1 text-zinc-300">
+                Slots: <strong className="text-white">{gatewayData.loggedInSlots}/{gatewayData.totalSlots}</strong> ready
+              </span>
+              <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-emerald-300">
+                Free to switch: <strong>{gatewayData.freeSlots}</strong>
+              </span>
+            </div>
+          ) : null}
+        </div>
+
+        {gatewaySlots.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-white/10 bg-zinc-950/60 p-4 text-xs text-zinc-400">
+            No <code className="text-zinc-200">vpn-gw-slot*</code> containers found yet on Ubuntu.
+            Run <code className="text-amber-300">bash ubuntu-host-agent/vpn-gateway/install-vpn-gateway.sh</code> and{' '}
+            <code className="text-amber-300">vpn-gw create 1</code> on Ubuntu to activate Slot 1.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            {gatewaySlots.map(gw => (
+              <div
+                key={gw.containerName}
+                className="rounded-xl border border-white/[0.08] bg-zinc-950/70 p-4 space-y-3"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono-code text-sm font-bold text-zinc-100">
+                        {gw.containerName}
+                      </span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                          gw.status === 'connected' && gw.tunUp
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : gw.status === 'not_logged_in'
+                              ? 'bg-amber-400/15 text-amber-300'
+                              : 'bg-zinc-800 text-zinc-400'
+                        }`}
+                      >
+                        {gw.status === 'connected' && gw.tunUp ? 'connected (tun0)' : gw.status}
+                      </span>
+                    </div>
+                    <div className="mt-1 space-y-0.5 text-xs text-zinc-400">
+                      <div>
+                        Region: <span className="font-mono-code text-zinc-200">{gw.region || 'Idle (ready)'}</span>
+                      </div>
+                      <div>
+                        Exit IP: <span className="font-mono-code text-emerald-300">{gw.exitIp || '—'}</span>
+                        {' · '}Subnet: <span className="font-mono-code text-zinc-300">{gw.subnet}</span>
+                      </div>
+                      <div>
+                        Attached Apps:{' '}
+                        <span className="text-zinc-200">
+                          {gw.attachedTenants.length > 0 ? gw.attachedTenants.join(', ') : 'None (auto-switchable)'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-2 border-t border-white/[0.06] pt-3">
+                  <div className="flex flex-wrap items-end gap-2">
+                    <div className="min-w-[170px] flex-1">
+                      <VpnRegionSelect
+                        value={gwRegionBySlot[gw.slot] ?? (gw.region || 'usa-miami')}
+                        onChange={next => setGwRegionBySlot(prev => ({ ...prev, [gw.slot]: next }))}
+                        compact
+                        excludeSmart
+                        disabled={busy || !data.agent.connected}
+                        ariaLabel={`Target region for slot ${gw.slot}`}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy || !data.agent.connected || !gw.loggedIn}
+                      onClick={() => {
+                        const target = (gwRegionBySlot[gw.slot] || gw.region || 'usa-miami').trim();
+                        void runGatewayAction({ action: 'connect', slot: gw.slot, region: target });
+                      }}
+                      className="inline-flex items-center gap-1 rounded-xl border border-emerald-500/30 bg-emerald-500/15 px-3 py-2 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-40 cursor-pointer"
+                    >
+                      <Wifi className="h-3 w-3" />
+                      <span>Connect</span>
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={busy || !data.agent.connected}
+                      onClick={() => setGwLoginSlot(gw.slot)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-white/[0.08] disabled:opacity-40 cursor-pointer"
+                    >
+                      <KeyRound className="h-3 w-3" />
+                      <span>Activate / Login</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || !data.agent.connected || gw.attachedTenants.length > 0 || gw.status !== 'connected'}
+                      onClick={() => void runGatewayAction({ action: 'disconnect', slot: gw.slot })}
+                      className="rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-white/[0.08] disabled:opacity-40 cursor-pointer"
+                    >
+                      Disconnect
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || !data.agent.connected || gw.attachedTenants.length > 0 || !gw.loggedIn}
+                      onClick={() => {
+                        if (confirm(`Log out vpn-gw-slot${gw.slot} to free its ExpressVPN device slot?`)) {
+                          void runGatewayAction({ action: 'logout', slot: gw.slot });
+                        }
+                      }}
+                      className="rounded-lg border border-red-500/25 bg-red-500/10 px-2.5 py-1.5 text-[11px] font-medium text-red-300 hover:bg-red-500/20 disabled:opacity-40 cursor-pointer"
+                    >
+                      Logout Slot
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Create New Profile */}
@@ -1428,12 +1596,13 @@ export function HostVpnTab({
         </div>
       )}
 
-      {/* Ephemeral Activation Code Modal */}
-      {loginTarget ? (
+      {/* Ephemeral Activation Code Modal (Profiles & Gateway Slots) */}
+      {loginTarget || gwLoginSlot !== null ? (
         <div
           data-modal-open="true"
           onClick={() => {
             setLoginTarget(null);
+            setGwLoginSlot(null);
             setActivationCode('');
           }}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
@@ -1442,22 +1611,31 @@ export function HostVpnTab({
             onClick={e => e.stopPropagation()}
             onSubmit={e => {
               e.preventDefault();
-              void runVpnAction({
-                action: 'login',
-                profile: loginTarget,
-                activationCode,
-              });
+              if (gwLoginSlot !== null) {
+                void runGatewayAction({
+                  action: 'login',
+                  slot: gwLoginSlot,
+                  activationCode,
+                });
+              } else if (loginTarget) {
+                void runVpnAction({
+                  action: 'login',
+                  profile: loginTarget,
+                  activationCode,
+                });
+              }
             }}
             className="w-full max-w-md rounded-2xl border border-white/10 bg-zinc-950 p-5 shadow-2xl space-y-4"
           >
             <div className="flex items-center justify-between">
               <h4 className="font-display text-sm font-bold text-zinc-100">
-                Activate expressvpn-{loginTarget}
+                Activate {gwLoginSlot !== null ? `vpn-gw-slot${gwLoginSlot}` : `expressvpn-${loginTarget}`}
               </h4>
               <button
                 type="button"
                 onClick={() => {
                   setLoginTarget(null);
+                  setGwLoginSlot(null);
                   setActivationCode('');
                 }}
                 className="rounded-lg border border-white/10 p-1 text-zinc-400 hover:text-white cursor-pointer"
@@ -1467,8 +1645,8 @@ export function HostVpnTab({
             </div>
             <p className="text-xs text-zinc-400">
               Your ExpressVPN activation code is piped directly to{' '}
-              <code className="text-zinc-200">expressvpnctl login</code> via stdin and is never
-              saved in MongoDB, browser storage, or logs.
+              <code className="text-zinc-200">expressvpnctl login</code> via an ephemeral 0600 temp
+              file and is never saved in MongoDB, browser storage, or logs.
             </p>
             <PasswordInput
               required
@@ -1485,7 +1663,7 @@ export function HostVpnTab({
               disabled={busy}
               className="w-full rounded-xl bg-amber-400 py-2.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-60 cursor-pointer"
             >
-              {busy ? 'Authenticating...' : 'Authenticate Profile'}
+              {busy ? 'Authenticating...' : gwLoginSlot !== null ? 'Authenticate Gateway Slot' : 'Authenticate Profile'}
             </button>
           </form>
         </div>

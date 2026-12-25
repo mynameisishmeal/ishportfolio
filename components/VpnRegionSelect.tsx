@@ -9,12 +9,37 @@ export interface VpnRegionOption {
   label: string;
 }
 
-let clientRegionCache: { items: VpnRegionOption[]; live: boolean; fetchedAt: number } | null = null;
-let inflightPromise: Promise<{ items: VpnRegionOption[]; live: boolean }> | null = null;
+export interface VpnGatewaySummary {
+  totalSlots: number;
+  loggedInSlots: number;
+  connectedSlots: number;
+  freeSlots: number;
+  activeRegions: string[];
+}
 
-async function fetchRegionsShared(force = false): Promise<{ items: VpnRegionOption[]; live: boolean }> {
-  if (!force && clientRegionCache && Date.now() - clientRegionCache.fetchedAt < 5 * 60 * 1000) {
-    return { items: clientRegionCache.items, live: clientRegionCache.live };
+let clientRegionCache: {
+  items: VpnRegionOption[];
+  live: boolean;
+  gatewaySummary: VpnGatewaySummary | null;
+  fetchedAt: number;
+} | null = null;
+let inflightPromise: Promise<{
+  items: VpnRegionOption[];
+  live: boolean;
+  gatewaySummary: VpnGatewaySummary | null;
+}> | null = null;
+
+async function fetchRegionsShared(force = false): Promise<{
+  items: VpnRegionOption[];
+  live: boolean;
+  gatewaySummary: VpnGatewaySummary | null;
+}> {
+  if (!force && clientRegionCache && Date.now() - clientRegionCache.fetchedAt < 2 * 60 * 1000) {
+    return {
+      items: clientRegionCache.items,
+      live: clientRegionCache.live,
+      gatewaySummary: clientRegionCache.gatewaySummary,
+    };
   }
   if (!force && inflightPromise) return inflightPromise;
 
@@ -23,10 +48,15 @@ async function fetchRegionsShared(force = false): Promise<{ items: VpnRegionOpti
     .then(d => {
       const items: VpnRegionOption[] = Array.isArray(d?.regions) ? d.regions : [];
       const live = Boolean(d?.live);
-      clientRegionCache = { items, live, fetchedAt: Date.now() };
-      return { items, live };
+      const gatewaySummary: VpnGatewaySummary | null = d?.gatewaySummary ?? null;
+      clientRegionCache = { items, live, gatewaySummary, fetchedAt: Date.now() };
+      return { items, live, gatewaySummary };
     })
-    .catch(() => ({ items: clientRegionCache?.items || [], live: false }))
+    .catch(() => ({
+      items: clientRegionCache?.items || [],
+      live: false,
+      gatewaySummary: clientRegionCache?.gatewaySummary || null,
+    }))
     .finally(() => {
       inflightPromise = null;
     });
@@ -38,6 +68,9 @@ async function fetchRegionsShared(force = false): Promise<{ items: VpnRegionOpti
 export function useVpnRegions() {
   const [regions, setRegions] = useState<VpnRegionOption[]>(clientRegionCache?.items || []);
   const [live, setLive] = useState<boolean>(clientRegionCache?.live || false);
+  const [gatewaySummary, setGatewaySummary] = useState<VpnGatewaySummary | null>(
+    clientRegionCache?.gatewaySummary || null
+  );
   const [loading, setLoading] = useState<boolean>(!clientRegionCache);
 
   useEffect(() => {
@@ -46,6 +79,7 @@ export function useVpnRegions() {
       if (!active) return;
       setRegions(res.items);
       setLive(res.live);
+      setGatewaySummary(res.gatewaySummary);
       setLoading(false);
     });
     return () => {
@@ -53,7 +87,7 @@ export function useVpnRegions() {
     };
   }, []);
 
-  return { regions, live, loading };
+  return { regions, live, gatewaySummary, loading };
 }
 
 /**
@@ -79,8 +113,13 @@ export default function VpnRegionSelect({
   disabled?: boolean;
   excludeSmart?: boolean;
 }) {
-  const { regions, live, loading } = useVpnRegions();
+  const { regions, live, gatewaySummary, loading } = useVpnRegions();
   const [query, setQuery] = useState('');
+
+  const activeRegionSet = useMemo(
+    () => new Set((gatewaySummary?.activeRegions || []).map(r => r.trim().toLowerCase())),
+    [gatewaySummary]
+  );
 
   const available = useMemo(
     () => (excludeSmart ? regions.filter(r => r.id !== 'smart') : regions),
@@ -97,6 +136,11 @@ export default function VpnRegionSelect({
         r.country.toLowerCase().includes(q)
     );
   }, [available, query]);
+
+  const activeFiltered = useMemo(
+    () => filtered.filter(r => activeRegionSet.has(r.id)),
+    [filtered, activeRegionSet]
+  );
 
   const grouped = useMemo(() => {
     const map = new Map<string, VpnRegionOption[]>();
@@ -168,15 +212,26 @@ export default function VpnRegionSelect({
                 No matching locations
               </option>
             ) : (
-              grouped.map(([country, items]) => (
-                <optgroup key={country} label={country}>
-                  {items.map(r => (
-                    <option key={r.id} value={r.id}>
-                      {r.label}
-                    </option>
-                  ))}
-                </optgroup>
-              ))
+              <>
+                {activeFiltered.length > 0 ? (
+                  <optgroup label="Instant Live Regions">
+                    {activeFiltered.map(r => (
+                      <option key={`live-${r.id}`} value={r.id}>
+                        ● {r.label} (Live Now)
+                      </option>
+                    ))}
+                  </optgroup>
+                ) : null}
+                {grouped.map(([country, items]) => (
+                  <optgroup key={country} label={country}>
+                    {items.map(r => (
+                      <option key={r.id} value={r.id}>
+                        {r.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </>
             )}
           </>
         )}

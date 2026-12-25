@@ -11,9 +11,18 @@ export interface VpnRegionOption {
   label: string;
 }
 
+export interface VpnGatewaySummary {
+  totalSlots: number;
+  loggedInSlots: number;
+  connectedSlots: number;
+  freeSlots: number;
+  activeRegions: string[];
+}
+
 let serverRegionsCache: {
   items: VpnRegionOption[];
   live: boolean;
+  gatewaySummary: VpnGatewaySummary | null;
   expiresAt: number;
 } | null = null;
 
@@ -40,6 +49,7 @@ export async function GET(request: Request) {
         live: serverRegionsCache.live,
         count: serverRegionsCache.items.length,
         regions: serverRegionsCache.items,
+        gatewaySummary: serverRegionsCache.gatewaySummary,
       });
     }
 
@@ -48,6 +58,7 @@ export async function GET(request: Request) {
       const res = await callHostAgent<{
         success?: boolean;
         regions?: VpnRegionOption[];
+        gatewaySummary?: VpnGatewaySummary | null;
       }>(
         agentCfg,
         'GET',
@@ -66,16 +77,19 @@ export async function GET(request: Request) {
           }));
 
         if (sanitized.length > 0) {
+          const gatewaySummary = res.data?.gatewaySummary ?? null;
           serverRegionsCache = {
             items: sanitized,
             live: true,
-            expiresAt: Date.now() + 10 * 60 * 1000,
+            gatewaySummary,
+            expiresAt: Date.now() + 2 * 60 * 1000,
           };
           return NextResponse.json({
             success: true,
             live: true,
             count: sanitized.length,
             regions: sanitized,
+            gatewaySummary,
           });
         }
       }
@@ -87,6 +101,7 @@ export async function GET(request: Request) {
     serverRegionsCache = {
       items: fallback,
       live: false,
+      gatewaySummary: null,
       expiresAt: Date.now() + 60 * 1000,
     };
 
@@ -95,6 +110,7 @@ export async function GET(request: Request) {
       live: false,
       count: fallback.length,
       regions: fallback,
+      gatewaySummary: null,
     });
   } catch {
     const fallback = fallbackFromConfig();
@@ -103,6 +119,7 @@ export async function GET(request: Request) {
       live: false,
       count: fallback.length,
       regions: fallback,
+      gatewaySummary: null,
     });
   }
 }

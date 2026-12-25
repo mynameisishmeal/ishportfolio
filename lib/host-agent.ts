@@ -275,6 +275,93 @@ export interface AgentVpnProfileLive {
   protectedProfile: boolean;
 }
 
+export interface AgentVpnGatewaySlot {
+  slot: number;
+  name: string;
+  containerName: string;
+  tenantNetwork: string;
+  transitNetwork: string;
+  subnet: string;
+  gatewayIp: string;
+  containerState: string;
+  status: 'connected' | 'disconnected' | 'not_logged_in' | 'connecting' | 'stopped' | 'unknown';
+  loggedIn: boolean;
+  region: string;
+  exitIp: string;
+  tunUp: boolean;
+  dnsServer: string;
+  attachedTenants: string[];
+}
+
+export interface AgentVpnGatewayInventory {
+  slots: AgentVpnGatewaySlot[];
+  totalSlots: number;
+  loggedInSlots: number;
+  connectedSlots: number;
+  freeSlots: number;
+  activeRegions: string[];
+  checkedAt?: string;
+}
+
+export async function fetchAgentVpnGateways(cfg: HostAgentConfig) {
+  return callHostAgent<{ success: boolean } & AgentVpnGatewayInventory>(
+    cfg,
+    'GET',
+    '/api/vpn-gateways',
+    undefined,
+    12000
+  );
+}
+
+export async function callAgentVpnGatewayLogin(
+  cfg: HostAgentConfig,
+  input: { slot: number; activationCode: string }
+) {
+  return callHostAgent<{ success: boolean; message?: string; slot?: AgentVpnGatewaySlot }>(
+    cfg,
+    'POST',
+    `/api/vpn-gateways/${encodeURIComponent(String(input.slot))}/login`,
+    { activationCode: input.activationCode },
+    30000
+  );
+}
+
+export async function callAgentVpnGatewayConnect(
+  cfg: HostAgentConfig,
+  input: { slot: number; region: string; force?: boolean }
+) {
+  return callHostAgent<{ success: boolean; message?: string; slot?: AgentVpnGatewaySlot }>(
+    cfg,
+    'POST',
+    `/api/vpn-gateways/${encodeURIComponent(String(input.slot))}/connect`,
+    { region: input.region, ...(input.force ? { force: true } : {}) },
+    45000
+  );
+}
+
+export async function callAgentVpnGatewayDisconnect(
+  cfg: HostAgentConfig,
+  input: { slot: number; force?: boolean }
+) {
+  return callHostAgent<{ success: boolean; message?: string; slot?: AgentVpnGatewaySlot }>(
+    cfg,
+    'POST',
+    `/api/vpn-gateways/${encodeURIComponent(String(input.slot))}/disconnect`,
+    { ...(input.force ? { force: true } : {}) },
+    20000
+  );
+}
+
+export async function callAgentVpnGatewayLogout(cfg: HostAgentConfig, slot: number) {
+  return callHostAgent<{ success: boolean; message?: string; slot?: AgentVpnGatewaySlot }>(
+    cfg,
+    'POST',
+    `/api/vpn-gateways/${encodeURIComponent(String(slot))}/logout`,
+    {},
+    20000
+  );
+}
+
 export async function fetchAgentHealth(cfg: HostAgentConfig) {
   return callHostAgent<AgentHealthResponse>(cfg, 'GET', '/api/health', undefined, 8000);
 }
