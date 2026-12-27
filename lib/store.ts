@@ -14,6 +14,7 @@ import {
   CloudflareAccountRecord,
   ContactMessage,
   CustomDomainSetupMethod,
+  Donation,
   DomainRouteRecord,
   DomainRouteStatus,
   GoogleAuthConfig,
@@ -44,6 +45,7 @@ import {
   Product,
   ProjectItem,
   PublicCloudflareAccount,
+  PublicDonation,
   PublicHostUser,
   PublicUserCloudflareAccount,
   SiteProfile,
@@ -3188,4 +3190,148 @@ export async function updateHostingRequestCustomDomain(
     { $set: { ...updates, updatedAt: now } },
     { returnDocument: 'after', projection: { _id: 0 } }
   );
+}
+
+// ============================================================================
+// Public Donations (Paystack + Bank Transfer)
+// ============================================================================
+let donationIndexPromise: Promise<void> | undefined;
+
+async function ensureDonationIndexes(db: Db): Promise<void> {
+  if (!donationIndexPromise) {
+    donationIndexPromise = (async () => {
+      const col = db.collection<Donation>('donations');
+      await Promise.all([
+        col.createIndex({ id: 1 }, { unique: true }),
+        col.createIndex({ paymentReference: 1 }, { unique: true }),
+        col.createIndex({ paymentStatus: 1, createdAt: -1 }),
+      ]);
+    })().catch(() => {
+      donationIndexPromise = undefined;
+    });
+  }
+  await donationIndexPromise;
+}
+
+export async function createDonation(input: {
+  donorName: string;
+  donorEmail: string;
+  anonymous: boolean;
+  message: string;
+  amount: number;
+  currencyCode: string;
+  currencySymbol: string;
+  paymentMethod: 'Paystack' | 'Bank Transfer';
+  paymentReference: string;
+}): Promise<Donation> {
+  const db = await readyDb();
+  await ensureDonationIndexes(db);
+  const now = new Date().toISOString();
+  const doc: Donation = {
+    id: `DON-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+    donorName: input.donorName.trim().slice(0, 80) || 'Supporter',
+    donorEmail: input.donorEmail.trim().toLowerCase().slice(0, 120),
+    anonymous: Boolean(input.anonymous),
+    message: input.message.trim().slice(0, 280),
+    amount: Math.round(input.amount * 100) / 100,
+    currencyCode: (input.currencyCode || 'USD').trim().toUpperCase(),
+    currencySymbol: (input.currencySymbol || '$').trim(),
+    paymentMethod: input.paymentMethod,
+    paymentStatus: 'pending',
+    paymentReference: input.paymentReference.trim(),
+    createdAt: now,
+  };
+  await db.collection<Donation>('donations').insertOne(doc);
+  return doc;
+}
+
+export async function getDonationByReference(reference: string): Promise<Donation | null> {
+  const db = await readyDb();
+  await ensureDonationIndexes(db);
+  return db
+    .collection<Donation>('donations')
+    .findOne({ paymentReference: reference.trim() }, { projection: { _id: 0 } });
+}
+
+export async function markDonationPaidByReference(
+  reference: string,
+  paystackTransactionId?: string
+): Promise<{ donation: Donation | null; newlyPaid: boolean; error?: string }> {
+  const db = await readyDb();
+  await ensureDonationIndexes(db);
+  const col = db.collection<Donation>('donations');
+  const now = new Date().toISOString();
+  const cleanTxId = paystackTransactionId?.trim() || '';
+
+  if (cleanTxId) {
+    const conflict = await col.findOne(
+      { paystackTransactionId: cleanTxId, paymentReference: { $ne: reference.trim() } },
+      { projection: { id: 1 } }
+    );
+    if (conflict) {
+      return {
+        donation: null,
+        newlyPaid: false,
+        error: 'This Paystack transaction ID was already recorded for another donation.',
+      };
+    }
+  }
+
+  const updated = await col.findOneAndUpdate(
+    {
+      paymentReference: reference.trim(),
+      paymentMethod: 'Paystack',
+      paymentStatus: 'pending',
+    },
+    {
+      $set: {
+        paymentStatus: 'paid',
+        paidAt: now,
+        ...(cleanTxId ? { paystackTransactionId: cleanTxId } : {}),
+      },
+    },
+    { returnDocument: 'after', projection: { _id: 0 } }
+  );
+
+  if (updated) {
+    return { donation: updated, newlyPaid: true };
+  }
+
+  const existing = await col.findOne(
+    { paymentReference: reference.trim() },
+    { projection: { _id: 0 } }
+  );
+  return { donation: existing, newlyPaid: false };
+}
+
+export async function listRecentPublicDonations(limit = 10): Promise<{
+  donations: PublicDonation[];
+  totalSupporters: number;
+}> {
+  const db = await readyDb();
+  await ensureDonationIndexes(db);
+  const col = db.collection<Donation>('donations');
+  const safeLimit = Math.max(1, Math.min(30, Math.floor(limit)));
+  const [rows, totalSupporters] = await Promise.all([
+    col
+      .find({ paymentStatus: 'paid' }, { projection: { _id: 0 } })
+      .sort({ paidAt: -1, createdAt: -1 })
+      .limit(safeLimit)
+      .toArray(),
+    col.countDocuments({ paymentStatus: 'paid' }),
+  ]);
+
+  const donations: PublicDonation[] = rows.map(d => ({
+    id: d.id,
+    displayName: d.anonymous ? 'Anonymous Supporter' : d.donorName || 'Supporter',
+    anonymous: Boolean(d.anonymous),
+    message: d.message || '',
+    amount: d.amount,
+    currencyCode: d.currencyCode,
+    currencySymbol: d.currencySymbol,
+    paidAt: d.paidAt,
+    createdAt: d.createdAt,
+  }));
+
+  return { donations, totalSupporters };
 }

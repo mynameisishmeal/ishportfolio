@@ -1,7 +1,7 @@
 import { DEFAULT_TELEGRAM_CONFIG } from './data';
 import { formatPrice } from './format';
 import { getTelegramConfig } from './store';
-import { ContactMessage, HostingRequest, Order, TelegramConfig } from './types';
+import { ContactMessage, Donation, HostingRequest, Order, TelegramConfig } from './types';
 
 function escapeHtml(value: string): string {
   return value
@@ -241,6 +241,32 @@ export async function notifyHostBankTransferToTelegram(
       ...(req.notes ? [``, `<b>Notes:</b> ${escapeHtml(req.notes)}`] : []),
       ``,
       `Open /admin -> Hosting to verify the transfer and unlock ZIP upload.`,
+    ]
+  );
+}
+
+export async function notifyDonationToTelegram(
+  donation: Donation
+): Promise<{ sent: boolean; error?: string }> {
+  const isBank = donation.paymentMethod === 'Bank Transfer';
+  const header = isBank
+    ? `<b>New Bank Transfer Donation Submitted (${escapeHtml(donation.id)})</b>`
+    : `<b>New Verified Donation Received (${escapeHtml(donation.id)})</b>`;
+  const donorLabel = donation.anonymous
+    ? `Anonymous (${escapeHtml(donation.donorName || 'Unnamed')})`
+    : escapeHtml(donation.donorName || 'Supporter');
+
+  return dispatchTelegramAlert(
+    cfg => cfg.notifyOrders,
+    [
+      header,
+      `<b>Amount:</b> ${escapeHtml(
+        formatPrice(donation.amount, donation.currencySymbol, donation.currencyCode)
+      )}`,
+      `<b>Supporter:</b> ${donorLabel}${donation.donorEmail ? ` (${escapeHtml(donation.donorEmail)})` : ''}`,
+      `<b>Method:</b> ${escapeHtml(donation.paymentMethod)} (${escapeHtml(donation.paymentStatus)})`,
+      `<b>Reference:</b> <code>${escapeHtml(donation.paymentReference)}</code>`,
+      ...(donation.message ? [``, `<b>Message:</b> ${escapeHtml(donation.message)}`] : []),
     ]
   );
 }

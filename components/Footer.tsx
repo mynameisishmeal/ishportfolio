@@ -32,6 +32,9 @@ export default function Footer() {
           <button type="button" onClick={() => goToPage(5)} className="transition hover:text-zinc-100 cursor-pointer">
             Contact
           </button>
+          <Link href="/donate" className="transition hover:text-zinc-100">
+            Donate
+          </Link>
           <Link href="/admin" className="text-amber-300 transition hover:opacity-80">
             Admin
           </Link>

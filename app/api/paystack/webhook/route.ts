@@ -1,8 +1,10 @@
 import { NextResponse } from 'next/server';
 import {
+  getDonationByReference,
   getHostingRequestByPaymentReference,
   getOrderByPaymentReference,
   getPaystackConfig,
+  markDonationPaidByReference,
   markHostingPaidByReference,
   markOrderPaidByReference,
 } from '@/lib/store';
@@ -11,7 +13,11 @@ import {
   verifyPaystackTransaction,
   verifyPaystackWebhookSignature,
 } from '@/lib/paystack';
-import { notifyHostPaidToTelegram, notifyOrderToTelegram } from '@/lib/telegram';
+import {
+  notifyDonationToTelegram,
+  notifyHostPaidToTelegram,
+  notifyOrderToTelegram,
+} from '@/lib/telegram';
 import { safeErrorMessage } from '@/lib/security';
 
 const MAX_WEBHOOK_BYTES = 1024 * 1024; // 1 MB safety cap
@@ -96,6 +102,37 @@ export async function POST(request: Request) {
               );
               if (newlyPaid && order) {
                 await notifyOrderToTelegram(order);
+              }
+            }
+          }
+        }
+      } else if (reference.startsWith('DON-')) {
+        const existingDonation = await getDonationByReference(reference);
+        if (
+          existingDonation &&
+          existingDonation.paymentMethod === 'Paystack' &&
+          existingDonation.paymentStatus !== 'paid'
+        ) {
+          const verification = await verifyPaystackTransaction({
+            secretKey: cfg.secretKey,
+            reference,
+          });
+          if (verification.ok && verification.data) {
+            const check = validateVerifiedPaystackTx(verification.data, {
+              kind: 'donation',
+              recordId: existingDonation.id,
+              reference: existingDonation.paymentReference,
+              expectedMinor: Math.round(existingDonation.amount * 100),
+              currencyCode: existingDonation.currencyCode || 'USD',
+              secretKey: cfg.secretKey,
+            });
+            if (check.valid) {
+              const { donation, newlyPaid } = await markDonationPaidByReference(
+                reference,
+                verification.data.id
+              );
+              if (newlyPaid && donation) {
+                await notifyDonationToTelegram(donation);
               }
             }
           }

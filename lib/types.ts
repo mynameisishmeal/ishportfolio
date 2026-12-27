@@ -493,6 +493,35 @@ export interface ChatThread {
   updatedAt: string;
 }
 
+export interface Donation {
+  id: string;
+  donorName: string;
+  donorEmail: string;
+  anonymous: boolean;
+  message: string;
+  amount: number;
+  currencyCode: string;
+  currencySymbol: string;
+  paymentMethod: 'Paystack' | 'Bank Transfer';
+  paymentStatus: PaymentStatus;
+  paymentReference: string;
+  paystackTransactionId?: string;
+  paidAt?: string;
+  createdAt: string;
+}
+
+export interface PublicDonation {
+  id: string;
+  displayName: string;
+  anonymous: boolean;
+  message: string;
+  amount: number;
+  currencyCode: string;
+  currencySymbol: string;
+  paidAt?: string;
+  createdAt: string;
+}
+
 export interface AppDataStore {
   profile: SiteProfile;
   projects: ProjectItem[];

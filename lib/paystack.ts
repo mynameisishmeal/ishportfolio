@@ -76,7 +76,7 @@ export interface VerifiedPaystackTx {
 }
 
 export interface ExpectedPaystackTx {
-  kind: 'shop_order' | 'zip_hosting';
+  kind: 'shop_order' | 'zip_hosting' | 'donation';
   recordId: string;
   userId?: string;
   reference: string;
@@ -143,6 +143,13 @@ export function validateVerifiedPaystackTx(
     }
     if (expected.userId && String(meta.userId || '') !== expected.userId) {
       return { valid: false, reason: 'Transaction does not belong to this account.' };
+    }
+  } else if (expected.kind === 'donation') {
+    if (String(meta.kind || '') !== 'donation') {
+      return { valid: false, reason: 'Transaction does not belong to a donation.' };
+    }
+    if (String(meta.donationId || '') !== expected.recordId) {
+      return { valid: false, reason: 'Transaction does not match this donation.' };
     }
   } else {
     if (String(meta.kind || '') !== 'zip_hosting') {

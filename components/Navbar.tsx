@@ -7,6 +7,7 @@ import { useStore } from '@/context/StoreContext';
 import { BOOK_PAGES } from './BookStage';
 import { CONTAINER_MODE_OPTIONS, FONT_SCALE_OPTIONS, toSafeHttpUrl } from '@/lib/format';
 import {
+  Heart,
   LogIn,
   Maximize2,
   Minimize2,
@@ -133,6 +134,13 @@ export default function Navbar() {
                 </button>
               );
             })}
+            <Link
+              href="/donate"
+              className="inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-xs font-medium tracking-[-0.01em] text-zinc-400 transition hover:text-zinc-100"
+            >
+              <Heart className="h-3 w-3 text-amber-300" />
+              <span>Donate</span>
+            </Link>
           </nav>
 
           <span aria-hidden="true" className="mx-1.5 h-4 w-px bg-white/10" />
@@ -461,6 +469,17 @@ export default function Navbar() {
                     </button>
                   );
                 })}
+                <Link
+                  href="/donate"
+                  onClick={() => setMobileOpen(false)}
+                  className="flex items-center justify-between rounded-xl px-3 py-2 text-left text-sm font-medium text-zinc-300 hover:bg-white/5 hover:text-white"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Heart className="h-3.5 w-3.5 text-amber-300" />
+                    <span>Donate</span>
+                  </span>
+                  <span className="font-mono-code text-xs opacity-60">/donate</span>
+                </Link>
               </nav>
 
               <div className="mt-3 space-y-2 border-t border-white/[0.08] pt-3">
