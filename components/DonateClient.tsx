@@ -9,6 +9,7 @@ import { formatPrice } from '@/lib/format';
 import type { PublicDonation } from '@/lib/types';
 import {
   ArrowLeft,
+  Award,
   Check,
   CheckCircle2,
   Coffee,
@@ -21,6 +22,7 @@ import {
   Share2,
   ShieldCheck,
   Sparkles,
+  Target,
   Wrench,
 } from 'lucide-react';
 import { SFMoon as Moon, SFSun as Sun } from './AppleIcons';
@@ -45,13 +47,73 @@ function generateNarrationCode(): string {
   return `DBT-${rand}`;
 }
 
-function getPresetsForCurrency(code: string): number[] {
+interface PresetTier {
+  amount: number;
+  label: string;
+  impact: string;
+  popular?: boolean;
+}
+
+function getPresetTiersForCurrency(code: string): { tiers: PresetTier[]; monthlyGoal: number } {
   const upper = (code || 'USD').trim().toUpperCase();
-  if (upper === 'NGN') return [2000, 5000, 10000, 25000, 50000];
-  if (upper === 'GHS') return [25, 50, 100, 250, 500];
-  if (upper === 'KES') return [300, 750, 1500, 3500, 7500];
-  if (upper === 'ZAR') return [50, 150, 300, 600, 1200];
-  return [5, 15, 25, 50, 100];
+  if (upper === 'NGN') {
+    return {
+      monthlyGoal: 100_000,
+      tiers: [
+        { amount: 2000, label: 'Coffee', impact: 'Buys a coffee for late-night shipping.' },
+        { amount: 5000, label: 'Supporter', impact: 'Helps cover domains & DNS renewals.', popular: true },
+        { amount: 10000, label: 'Server Boost', impact: 'Keeps live servers, tunnels & demos running.' },
+        { amount: 25000, label: 'Tool Sponsor', impact: 'Backs a new free utility or open release.' },
+        { amount: 50000, label: 'Patron', impact: 'Major boost toward monthly hosting & R&D.' },
+      ],
+    };
+  }
+  if (upper === 'GHS') {
+    return {
+      monthlyGoal: 2000,
+      tiers: [
+        { amount: 25, label: 'Coffee', impact: 'Buys a coffee for late-night shipping.' },
+        { amount: 50, label: 'Supporter', impact: 'Helps cover domains & DNS renewals.', popular: true },
+        { amount: 100, label: 'Server Boost', impact: 'Keeps live servers, tunnels & demos running.' },
+        { amount: 250, label: 'Tool Sponsor', impact: 'Backs a new free utility or open release.' },
+        { amount: 500, label: 'Patron', impact: 'Major boost toward monthly hosting & R&D.' },
+      ],
+    };
+  }
+  if (upper === 'KES') {
+    return {
+      monthlyGoal: 25_000,
+      tiers: [
+        { amount: 300, label: 'Coffee', impact: 'Buys a coffee for late-night shipping.' },
+        { amount: 750, label: 'Supporter', impact: 'Helps cover domains & DNS renewals.', popular: true },
+        { amount: 1500, label: 'Server Boost', impact: 'Keeps live servers, tunnels & demos running.' },
+        { amount: 3500, label: 'Tool Sponsor', impact: 'Backs a new free utility or open release.' },
+        { amount: 7500, label: 'Patron', impact: 'Major boost toward monthly hosting & R&D.' },
+      ],
+    };
+  }
+  if (upper === 'ZAR') {
+    return {
+      monthlyGoal: 4000,
+      tiers: [
+        { amount: 50, label: 'Coffee', impact: 'Buys a coffee for late-night shipping.' },
+        { amount: 150, label: 'Supporter', impact: 'Helps cover domains & DNS renewals.', popular: true },
+        { amount: 300, label: 'Server Boost', impact: 'Keeps live servers, tunnels & demos running.' },
+        { amount: 600, label: 'Tool Sponsor', impact: 'Backs a new free utility or open release.' },
+        { amount: 1200, label: 'Patron', impact: 'Major boost toward monthly hosting & R&D.' },
+      ],
+    };
+  }
+  return {
+    monthlyGoal: 250,
+    tiers: [
+      { amount: 5, label: 'Coffee', impact: 'Buys a coffee for late-night shipping.' },
+      { amount: 15, label: 'Supporter', impact: 'Helps cover domains & DNS renewals.', popular: true },
+      { amount: 25, label: 'Server Boost', impact: 'Keeps live servers, tunnels & demos running.' },
+      { amount: 50, label: 'Tool Sponsor', impact: 'Backs a new free utility or open release.' },
+      { amount: 100, label: 'Patron', impact: 'Major boost toward monthly hosting & R&D.' },
+    ],
+  };
 }
 
 function formatRelativeDate(iso?: string): string {
@@ -69,9 +131,11 @@ function formatRelativeDate(iso?: string): string {
 export default function DonateClient({
   initialDonations,
   initialTotalSupporters,
+  initialMonthlyRaised,
 }: {
   initialDonations: PublicDonation[];
   initialTotalSupporters: number;
+  initialMonthlyRaised: number;
 }) {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -79,12 +143,17 @@ export default function DonateClient({
 
   const currencyCode = (profile.currencyCode || 'USD').trim().toUpperCase();
   const currencySymbol = (profile.currencySymbol || '$').trim();
-  const presets = useMemo(() => getPresetsForCurrency(currencyCode), [currencyCode]);
+  const { tiers: presetTiers, monthlyGoal } = useMemo(
+    () => getPresetTiersForCurrency(currencyCode),
+    [currencyCode]
+  );
 
   const paystackEnabled = Boolean(paymentConfig.paystackEnabled);
   const bankTransferEnabled = Boolean(paymentConfig.bankTransferEnabled && paymentConfig.bankTransfer);
 
-  const [selectedPreset, setSelectedPreset] = useState<number | null>(presets[1] ?? presets[0]);
+  const [selectedPreset, setSelectedPreset] = useState<number | null>(
+    presetTiers[1]?.amount ?? presetTiers[0]?.amount ?? null
+  );
   const [customAmount, setCustomAmount] = useState<string>('');
   const [donorName, setDonorName] = useState<string>('');
   const [donorEmail, setDonorEmail] = useState<string>('');
@@ -103,6 +172,7 @@ export default function DonateClient({
 
   const [recentDonations, setRecentDonations] = useState<PublicDonation[]>(initialDonations);
   const [totalSupporters, setTotalSupporters] = useState<number>(initialTotalSupporters);
+  const [monthlyRaised, setMonthlyRaised] = useState<number>(initialMonthlyRaised);
 
   const [copiedField, setCopiedField] = useState<string>('');
   const [sharedCopied, setSharedCopied] = useState<boolean>(false);
@@ -151,6 +221,9 @@ export default function DonateClient({
           if (!cancelled && recJson?.success && Array.isArray(recJson.donations)) {
             setRecentDonations(recJson.donations);
             setTotalSupporters(Number(recJson.totalSupporters || recJson.donations.length));
+            if (typeof recJson.monthlyRaised === 'number') {
+              setMonthlyRaised(recJson.monthlyRaised);
+            }
           }
         }
       } catch {
@@ -178,6 +251,26 @@ export default function DonateClient({
     }
     return selectedPreset ?? 0;
   }, [customAmount, selectedPreset]);
+
+  const activeTier = useMemo(() => {
+    if (effectiveAmount <= 0) return null;
+    const exact = presetTiers.find(t => t.amount === effectiveAmount);
+    if (exact) return exact;
+    const matched = [...presetTiers].reverse().find(t => effectiveAmount >= t.amount);
+    return matched || presetTiers[0] || null;
+  }, [effectiveAmount, presetTiers]);
+
+  const goalPercent = useMemo(() => {
+    if (!monthlyGoal || monthlyGoal <= 0) return 0;
+    return Math.min(100, Math.round((monthlyRaised / monthlyGoal) * 100));
+  }, [monthlyRaised, monthlyGoal]);
+
+  const currentMonthName = useMemo(
+    () => new Date().toLocaleString('en-US', { month: 'long' }),
+    []
+  );
+
+  const openFoundingSpots = Math.max(0, 3 - recentDonations.length);
 
   const minAmount = currencyCode === 'NGN' ? 100 : 1;
 
@@ -493,29 +586,58 @@ export default function DonateClient({
                       ) : null}
                     </div>
 
-                    <div className="grid grid-cols-3 gap-2 sm:grid-cols-5">
-                      {presets.map(amt => {
-                        const active = customAmount.trim() === '' && selectedPreset === amt;
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                      {presetTiers.map(tier => {
+                        const active = customAmount.trim() === '' && selectedPreset === tier.amount;
                         return (
                           <button
-                            key={amt}
+                            key={tier.amount}
                             type="button"
                             onClick={() => {
-                              setSelectedPreset(amt);
+                              setSelectedPreset(tier.amount);
                               setCustomAmount('');
                               setError('');
                             }}
-                            className={`font-mono-code rounded-xl border px-2.5 py-2.5 text-xs font-semibold transition cursor-pointer ${
+                            className={`relative flex flex-col items-center justify-center rounded-xl border px-2 py-2.5 text-center transition cursor-pointer ${
                               active
                                 ? 'border-amber-400/70 bg-amber-400 text-zinc-950 shadow-sm'
                                 : 'border-white/10 bg-zinc-950/70 text-zinc-200 hover:border-white/25 hover:bg-white/[0.06]'
                             }`}
                           >
-                            {formatPrice(amt, currencySymbol, currencyCode)}
+                            {tier.popular ? (
+                              <span
+                                className={`mb-0.5 rounded-full px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide ${
+                                  active
+                                    ? 'bg-zinc-950/15 text-zinc-950'
+                                    : 'bg-amber-400/15 text-amber-300'
+                                }`}
+                              >
+                                Popular
+                              </span>
+                            ) : null}
+                            <span className="font-mono-code text-xs font-bold">
+                              {formatPrice(tier.amount, currencySymbol, currencyCode)}
+                            </span>
+                            <span
+                              className={`mt-0.5 text-[10px] font-medium ${
+                                active ? 'text-zinc-950/80' : 'text-zinc-400'
+                              }`}
+                            >
+                              {tier.label}
+                            </span>
                           </button>
                         );
                       })}
                     </div>
+
+                    {activeTier ? (
+                      <div className="flex items-center gap-2 rounded-xl border border-amber-400/20 bg-amber-400/[0.07] px-3 py-2 text-[11px] text-zinc-300">
+                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                        <span>
+                          <strong className="text-zinc-100">{activeTier.label}:</strong> {activeTier.impact}
+                        </span>
+                      </div>
+                    ) : null}
 
                     <div className="relative">
                       <span className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 font-mono-code text-xs font-semibold text-zinc-400">
@@ -770,13 +892,51 @@ export default function DonateClient({
               )}
             </motion.section>
 
-            {/* Right Column: What It Supports + Recent Supporters */}
+            {/* Right Column: Live Monthly Goal + Impact + Founding Supporters */}
             <motion.aside
               initial={{ opacity: 0, y: 16 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.45, delay: 0.12, ease: [0.16, 1, 0.3, 1] }}
               className="space-y-6 lg:col-span-5"
             >
+              {/* Live Monthly Infrastructure Goal (100% real verified data) */}
+              <div className="rounded-3xl border border-white/[0.08] bg-zinc-900/70 p-6 space-y-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Target className="h-4 w-4 text-amber-300" />
+                    <h2 className="font-display text-sm font-bold text-zinc-100">
+                      {currentMonthName} Server &amp; Build Goal
+                    </h2>
+                  </div>
+                  <span className="font-mono-code rounded-full border border-amber-400/30 bg-amber-400/10 px-2.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                    {goalPercent}%
+                  </span>
+                </div>
+
+                <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-950/80 ring-1 ring-white/[0.06]">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-amber-400 to-emerald-400 transition-all duration-500"
+                    style={{ width: `${Math.max(goalPercent, monthlyRaised > 0 ? 4 : 0)}%` }}
+                  />
+                </div>
+
+                <div className="flex items-baseline justify-between gap-2 text-xs">
+                  <span className="font-mono-code font-bold text-zinc-100">
+                    {monthlyRaised > 0
+                      ? formatPrice(monthlyRaised, currencySymbol, currencyCode)
+                      : `${currencySymbol}0`}{' '}
+                    <span className="font-sans font-normal text-zinc-400">raised this month</span>
+                  </span>
+                  <span className="font-mono-code text-[11px] text-zinc-400">
+                    of {formatPrice(monthlyGoal, currencySymbol, currencyCode)}
+                  </span>
+                </div>
+
+                <p className="text-[11px] leading-relaxed text-zinc-400">
+                  Tracks verified contributions toward hosting uptime, domains, and open tools.
+                </p>
+              </div>
+
               {/* What Your Support Fuels */}
               <div className="rounded-3xl border border-white/[0.08] bg-zinc-900/70 p-6 space-y-4">
                 <h2 className="font-display text-sm font-bold text-zinc-100">
@@ -821,54 +981,76 @@ export default function DonateClient({
                 </div>
               </div>
 
-              {/* Recent Verified Supporters */}
+              {/* Founding & Recent Verified Supporters */}
               <div className="rounded-3xl border border-white/[0.08] bg-zinc-900/70 p-6 space-y-4">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <Sparkles className="h-4 w-4 text-amber-300" />
+                    <Award className="h-4 w-4 text-amber-300" />
                     <h2 className="font-display text-sm font-bold text-zinc-100">
-                      Recent Supporters
+                      Supporters Wall
                     </h2>
                   </div>
-                  {totalSupporters > 0 ? (
-                    <span className="font-mono-code rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-0.5 text-[10px] font-semibold text-zinc-300">
-                      {totalSupporters} {totalSupporters === 1 ? 'supporter' : 'supporters'}
-                    </span>
-                  ) : null}
+                  <span className="font-mono-code rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-0.5 text-[10px] font-semibold text-zinc-300">
+                    {totalSupporters > 0
+                      ? `${totalSupporters} verified`
+                      : 'Founding spots open'}
+                  </span>
                 </div>
 
-                {recentDonations.length === 0 ? (
-                  <div className="rounded-2xl border border-dashed border-white/10 bg-zinc-950/50 p-5 text-center text-xs text-zinc-400">
-                    Be the first supporter on the wall — every verified donation appears here
-                    (or anonymously if you prefer).
-                  </div>
-                ) : (
-                  <div className="space-y-3">
-                    {recentDonations.map(item => (
-                      <div
-                        key={item.id}
-                        className="rounded-2xl border border-white/[0.07] bg-zinc-950/60 p-3.5 text-xs"
-                      >
-                        <div className="flex items-center justify-between gap-2">
+                <div className="space-y-2.5">
+                  {recentDonations.map((item, idx) => (
+                    <div
+                      key={item.id}
+                      className="rounded-2xl border border-white/[0.07] bg-zinc-950/60 p-3.5 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
                           <span className="font-semibold text-zinc-100 truncate">
                             {item.displayName}
                           </span>
-                          <span className="font-mono-code shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
-                            {formatPrice(item.amount, item.currencySymbol, item.currencyCode)}
-                          </span>
+                          {totalSupporters - idx <= 10 ? (
+                            <span className="shrink-0 rounded-full border border-amber-400/30 bg-amber-400/10 px-1.5 py-0.5 text-[9px] font-semibold text-amber-300">
+                              Founding
+                            </span>
+                          ) : null}
                         </div>
-                        {item.message ? (
-                          <p className="mt-1.5 leading-relaxed text-zinc-300">
-                            &ldquo;{item.message}&rdquo;
-                          </p>
-                        ) : null}
-                        <p className="mt-1.5 text-[10px] text-zinc-500">
-                          {formatRelativeDate(item.paidAt || item.createdAt)}
-                        </p>
+                        <span className="font-mono-code shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
+                          {formatPrice(item.amount, item.currencySymbol, item.currencyCode)}
+                        </span>
                       </div>
-                    ))}
-                  </div>
-                )}
+                      {item.message ? (
+                        <p className="mt-1.5 leading-relaxed text-zinc-300">
+                          &ldquo;{item.message}&rdquo;
+                        </p>
+                      ) : null}
+                      <p className="mt-1.5 text-[10px] text-zinc-500">
+                        {formatRelativeDate(item.paidAt || item.createdAt)}
+                      </p>
+                    </div>
+                  ))}
+
+                  {openFoundingSpots > 0 ? (
+                    <div className="space-y-2">
+                      {Array.from({ length: openFoundingSpots }).map((_, i) => {
+                        const spotNum = recentDonations.length + i + 1;
+                        return (
+                          <div
+                            key={`open-spot-${spotNum}`}
+                            className="flex items-center justify-between gap-2 rounded-2xl border border-dashed border-white/10 bg-zinc-950/35 px-3.5 py-2.5 text-xs"
+                          >
+                            <div className="flex items-center gap-2 text-zinc-400">
+                              <span className="font-mono-code inline-flex h-5 w-5 items-center justify-center rounded-full border border-amber-400/30 bg-amber-400/10 text-[10px] font-bold text-amber-300">
+                                #{spotNum}
+                              </span>
+                              <span>Founding Supporter spot available</span>
+                            </div>
+                            <span className="text-[10px] font-medium text-amber-300">Claim yours</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
               </div>
             </motion.aside>
           </div>

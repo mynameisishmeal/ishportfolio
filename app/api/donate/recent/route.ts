@@ -10,12 +10,14 @@ export async function GET() {
       success: true,
       donations: data.donations,
       totalSupporters: data.totalSupporters,
+      monthlyRaised: data.monthlyRaised,
     });
   } catch {
     return NextResponse.json({
       success: true,
       donations: [],
       totalSupporters: 0,
+      monthlyRaised: 0,
     });
   }
 }

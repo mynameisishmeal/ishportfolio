@@ -3307,19 +3307,38 @@ export async function markDonationPaidByReference(
 export async function listRecentPublicDonations(limit = 10): Promise<{
   donations: PublicDonation[];
   totalSupporters: number;
+  monthlyRaised: number;
 }> {
   const db = await readyDb();
   await ensureDonationIndexes(db);
   const col = db.collection<Donation>('donations');
   const safeLimit = Math.max(1, Math.min(30, Math.floor(limit)));
-  const [rows, totalSupporters] = await Promise.all([
+  const monthStart = new Date();
+  monthStart.setUTCDate(1);
+  monthStart.setUTCHours(0, 0, 0, 0);
+  const monthStartIso = monthStart.toISOString();
+
+  const [rows, totalSupporters, monthRows] = await Promise.all([
     col
       .find({ paymentStatus: 'paid' }, { projection: { _id: 0 } })
       .sort({ paidAt: -1, createdAt: -1 })
       .limit(safeLimit)
       .toArray(),
     col.countDocuments({ paymentStatus: 'paid' }),
+    col
+      .find(
+        {
+          paymentStatus: 'paid',
+          $or: [{ paidAt: { $gte: monthStartIso } }, { createdAt: { $gte: monthStartIso } }],
+        },
+        { projection: { _id: 0, amount: 1 } }
+      )
+      .toArray(),
   ]);
+
+  const monthlyRaised = Math.round(
+    monthRows.reduce((sum, item) => sum + (Number.isFinite(item.amount) ? item.amount : 0), 0) * 100
+  ) / 100;
 
   const donations: PublicDonation[] = rows.map(d => ({
     id: d.id,
@@ -3333,5 +3352,5 @@ export async function listRecentPublicDonations(limit = 10): Promise<{
     createdAt: d.createdAt,
   }));
 
-  return { donations, totalSupporters };
+  return { donations, totalSupporters, monthlyRaised };
 }

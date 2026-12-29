@@ -26,11 +26,13 @@ export async function generateMetadata(): Promise<Metadata> {
 export default async function DonatePage() {
   let initialDonations: PublicDonation[] = [];
   let initialTotalSupporters = 0;
+  let initialMonthlyRaised = 0;
 
   try {
     const recent = await listRecentPublicDonations(10);
     initialDonations = recent.donations;
     initialTotalSupporters = recent.totalSupporters;
+    initialMonthlyRaised = recent.monthlyRaised;
   } catch {
     // Graceful fallback if MongoDB is temporarily unavailable
   }
@@ -40,6 +42,7 @@ export default async function DonatePage() {
       <DonateClient
         initialDonations={initialDonations}
         initialTotalSupporters={initialTotalSupporters}
+        initialMonthlyRaised={initialMonthlyRaised}
       />
     </Suspense>
   );
